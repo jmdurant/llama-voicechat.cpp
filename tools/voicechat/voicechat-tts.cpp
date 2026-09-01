@@ -273,6 +273,11 @@ struct voicechat_tts {
     std::mt19937 rng;
     std::vector<float> vbuf;
 
+    int checkpoint_pos = -1;
+    size_t checkpoint_frames = 0;
+    std::vector<int32_t> checkpoint_prev_code;
+    std::mt19937 checkpoint_rng;
+
     bool load(const char * fname, const char * device, int n_threads, int n_frames_max, uint32_t seed);
     bool init_backend(const char * device, int n_threads);
     bool mirror_weights();
@@ -1310,6 +1315,28 @@ static std::vector<float> codec_decode(voicechat_tts * tts, const std::vector<fl
 
 int voicechat_tts_n_frames(const voicechat_tts * tts) {
     return tts ? (int) tts->frames.size() : 0;
+}
+
+void voicechat_tts_checkpoint(voicechat_tts * tts) {
+    if (!tts) {
+        return;
+    }
+    tts->checkpoint_pos       = tts->pos;
+    tts->checkpoint_frames    = tts->frames.size();
+    tts->checkpoint_prev_code = tts->prev_code;
+    tts->checkpoint_rng       = tts->rng;
+}
+
+bool voicechat_tts_reset_to_checkpoint(voicechat_tts * tts) {
+    if (!tts || tts->checkpoint_pos < 0 || tts->checkpoint_frames > tts->frames.size()) {
+        return false;
+    }
+    tts->pos       = tts->checkpoint_pos;
+    tts->prev_code = tts->checkpoint_prev_code;
+    tts->rng       = tts->checkpoint_rng;
+    tts->frames.resize(tts->checkpoint_frames);
+    tts->frame_toks.resize(tts->checkpoint_frames);
+    return true;
 }
 
 bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip, int n_take) {

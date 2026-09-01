@@ -395,8 +395,11 @@ mode; every log line stays on stderr):
 ```
 {"cmd":"system","text":"You are ..."}          before the first turn only
 {"cmd":"turn","audio":"in.wav","out":"out.wav"}
+{"cmd":"turn","audio":"in.wav","out":"out.wav","stream_frames":16,"initial_stream_frames":24}
+{"cmd":"cancel_turn","turn":1}
+{"cmd":"say","text":"Hello","out":"hello.wav"}
 {"cmd":"tool_response","text":"{...}"}         while a call is pending
-{"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
+{"cmd":"reset_system"} {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
 ```
 
 ```
@@ -411,6 +414,23 @@ settles; `out` gets exactly that turn's frames, decoded with a few frames of
 causal run-up so it does not start on a codec transient. The same code runs the
 one-shot mode, where `--audio` may now be given several times - each clip is one
 turn of the same conversation.
+
+`stream_frames` enables incremental wav output for that turn. Each `audio`
+event names an ordered `out.part-N.wav` range as soon as at least that many new
+speech frames are ready. `sequence` starts at one and `turn_end` closes the
+stream. Omitting `stream_frames` preserves the single `out` wav behavior.
+`initial_stream_frames` can require a larger first chunk while later chunks use
+`stream_frames`. This gives playback more startup margin without increasing
+every chunk.
+
+`reset_system` removes every turn after the last `system` command and restores
+the matching speech-generator state. It preserves loaded weights and the
+system-prefix cache. `reset` clears the whole timeline, including the system
+prompt.
+
+`cancel_turn` cooperatively stops the matching active turn between inference or
+speech-generation steps. Its `turn_end` event includes `"cancelled":true`; the
+partial turn remains on the conversation timeline, but no more audio is written.
 
 `--session-seconds` (default 180) caps the timeline; it sizes the tts kv cache
 (~126 KiB per frame) and has to fit in the llm context.
@@ -478,6 +498,8 @@ All of them are no-ops when unset.
 | `VC_PACE_DUMP=1` | one line per speech frame, for tts pacing |
 | `VC_TTS_DEBUG=1` | MoG sampler, per unmask iteration |
 | `VC_TTS_DUMP_CODES=<file>` | raw frame codes plus the text token per frame |
+| `VC_MAX_TOOL_ROUNDS=<n>` | completed function-call rounds allowed in one caller turn (default `1`; one round may contain parallel calls) |
+| `VC_MAX_TOOL_ERRORS=<n>` | consecutive error responses before the function channel circuit opens (default `2`) |
 
 ### Tool calls in one pass
 

@@ -39,13 +39,17 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::ordered_json;
@@ -360,6 +364,10 @@ struct vc_session {
     llama_token fprev    = 0;   // function channel token of frame t-1
     int         n_turns  = 0;
     bool        sys_done = false;
+    int         sys_t     = -1;
+    llama_token sys_prev  = 0;
+    llama_token sys_fprev = 0;
+    std::vector<uint8_t> sys_state;
 
     // last frame's output, set by step()
     llama_token last_text = 0;
@@ -391,6 +399,19 @@ struct vc_session {
     // first frame past the audio, the reference's force_bos_positions
     bool force_bos = getenv("VC_FORCE_BOS") != nullptr;
     bool want_bos  = false;
+    // A realtime caller must not sit in silence while the model retries bad
+    // tool arguments forever. After this many consecutive error responses,
+    // ignore further function-channel calls for the rest of the turn so the
+    // text/speech channel can ask the caller for the missing information.
+    int n_tool_errors_max = getenv("VC_MAX_TOOL_ERRORS")
+        ? std::max(1, atoi(getenv("VC_MAX_TOOL_ERRORS"))) : 2;
+    // Duplex inference may emit a call before the caller's final audio frames.
+    // When those frames resume after EOTR they can spuriously trigger another
+    // call. One round can already contain parallel calls, so direct-tool voice
+    // sessions default to one completed round per caller turn. Brokered setups
+    // may raise this (for example, catalog search followed by execution).
+    int n_tool_rounds_max = getenv("VC_MAX_TOOL_ROUNDS")
+        ? std::max(1, atoi(getenv("VC_MAX_TOOL_ROUNDS"))) : 1;
 
     vc_events ev;
 
@@ -399,16 +420,19 @@ struct vc_session {
     // <TOOL_RESPONSE>[...]</TOOL_RESPONSE> if it is bare); empty means "no
     // answer", and the model carries on without one.
     std::function<std::string(const std::string &)> on_tool_call;
+    std::function<bool(int)> is_cancelled;
 
     bool init(common_params & params, const std::string & tts_gguf, const std::string & tts_dev);
     bool init_tts();
     void teardown();
     void reset();
+    bool checkpoint_system();
+    bool reset_system();
 
     void tts_feed(llama_token tok);
     bool step(const float * a, bool conditioning, llama_token force_func, bool feed_tts);
     bool run_system(const std::string & prompt);
-    bool run_turn(const std::string & wav_path, const std::string & out_wav, json & result);
+    bool run_turn(const std::string & wav_path, const std::string & out_wav, int stream_frames, int initial_stream_frames, json & result);
 };
 
 bool vc_session::init(common_params & params, const std::string & tts_gguf, const std::string & tts_dev) {
@@ -541,6 +565,8 @@ void vc_session::reset() {
     fprev    = tok_pad;
     n_turns  = 0;
     sys_done = false;
+    sys_t    = -1;
+    sys_state.clear();
     tts_q.clear();
     tts_quiet = 0;
     tts_released  = 0;
@@ -552,6 +578,56 @@ void vc_session::reset() {
         tts = nullptr;
         init_tts();
     }
+}
+
+bool vc_session::checkpoint_system() {
+    const int64_t t0 = ggml_time_ms();
+    const size_t size = llama_state_seq_get_size(lctx, 0);
+    if (size == 0) {
+        return false;
+    }
+    sys_state.resize(size);
+    if (llama_state_seq_get_data(lctx, sys_state.data(), sys_state.size(), 0) != size) {
+        sys_state.clear();
+        return false;
+    }
+    sys_t     = t;
+    sys_prev  = prev;
+    sys_fprev = fprev;
+    if (tts) {
+        voicechat_tts_checkpoint(tts);
+    }
+    LOG_INF("system checkpoint: %.1f MiB in %" PRId64 " ms\n", size / 1048576.0, ggml_time_ms() - t0);
+    return true;
+}
+
+bool vc_session::reset_system() {
+    if (!sys_done || sys_t < 0) {
+        return false;
+    }
+    const int64_t t0 = ggml_time_ms();
+    llama_memory_clear(llama_get_memory(lctx), true);
+    if (llama_state_seq_set_data(lctx, sys_state.data(), sys_state.size(), 0) != sys_state.size()) {
+        return false;
+    }
+    if (tts && !voicechat_tts_reset_to_checkpoint(tts)) {
+        return false;
+    }
+    common_sampler_reset(smpl);
+    t        = sys_t;
+    prev     = sys_prev;
+    fprev    = sys_fprev;
+    n_turns  = 0;
+    last_text = tok_pad;
+    last_func = tok_pad;
+    tts_q.clear();
+    tts_quiet = 0;
+    tts_released  = 0;
+    tts_voiced    = 0;
+    tts_wait      = 0;
+    tts_first_tok = -1;
+    LOG_INF("system checkpoint restored in %" PRId64 " ms\n", ggml_time_ms() - t0);
+    return true;
 }
 
 // The text channel on its way to the speech channel.
@@ -725,7 +801,7 @@ bool vc_session::step(const float * a, bool conditioning, llama_token force_func
 bool vc_session::run_system(const std::string & prompt) {
     if (prompt.empty()) {
         sys_done = true;
-        return true;
+        return checkpoint_system();
     }
     std::vector<llama_token> toks;
     toks.push_back(tok_bos);
@@ -753,12 +829,12 @@ bool vc_session::run_system(const std::string & prompt) {
     }
     LOG_INF("system prompt: %" PRId64 " ms\n", ggml_time_ms() - t0);
     sys_done = true;
-    return true;
+    return checkpoint_system();
 }
 
 // One turn: the user's audio, then decoding past it until the model falls quiet,
 // then draining the speech channel until it settles.
-bool vc_session::run_turn(const std::string & wav_path, const std::string & out_wav, json & result) {
+bool vc_session::run_turn(const std::string & wav_path, const std::string & out_wav, int stream_frames, int initial_stream_frames, json & result) {
     sys_done = true;   // no system prompt may be inserted mid-conversation
 
     // ------------------------------------------------------------- encode
@@ -821,6 +897,11 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
                  {"frames", n_frames}, {"seconds", n_frames / 12.5},
                  {"t", t}});
 
+    auto cancelled = [&]() {
+        return is_cancelled && is_cancelled(n_turns);
+    };
+    bool was_cancelled = false;
+
     // --------------------------------------------------------- duplex loop
     const int64_t t_gen    = ggml_time_ms();
     const int     tts_first = tts ? voicechat_tts_n_frames(tts) : 0;
@@ -838,6 +919,36 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
     std::vector<llama_token> rep_hist;
     std::string transcript;
 
+    int streamed_until = -1;
+    int stream_sequence = 0;
+    auto stream_audio = [&](bool final) {
+        if (!tts || out_wav.empty() || stream_frames <= 0 || tts_first_tok < 0) {
+            return true;
+        }
+        int first = streamed_until;
+        if (first < 0) {
+            first = std::max(tts_first, tts_first_tok - 6);
+        }
+        const int n_have = voicechat_tts_n_frames(tts);
+        const int n_ready = n_have - first;
+        const int n_required = streamed_until < 0 ? std::max(stream_frames, initial_stream_frames) : stream_frames;
+        if (n_ready <= 0 || (!final && n_ready < n_required)) {
+            return true;
+        }
+        const std::string part = out_wav + ".part-" + std::to_string(++stream_sequence) + ".wav";
+        const int64_t t_wav = ggml_time_ms();
+        if (!voicechat_tts_write_wav(tts, part.c_str(), first, n_ready)) {
+            ev.error("could not write " + part);
+            return false;
+        }
+        ev.emit(json{{"kind", "audio"}, {"turn", n_turns}, {"path", part},
+                     {"partial", true}, {"sequence", stream_sequence}, {"final", final},
+                     {"frames", n_ready}, {"seconds", n_ready / 12.5},
+                     {"ms", (int64_t) (ggml_time_ms() - t_wav)}});
+        streamed_until = n_have;
+        return true;
+    };
+
     // A tool call freezes the user's audio: the reference inserts the call, the
     // response and eotr as extra positions with a zero audio embedding
     // (_expand_for_function_calling), which is what "the model stops listening
@@ -851,8 +962,15 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
     std::vector<llama_token> inject;
     size_t                   inject_i = 0;
     json                     calls    = json::array();
+    int                      n_tool_errors = 0;
+    int                      n_tool_rounds = 0;
+    bool                     tool_circuit_open = false;
 
     while (true) {
+        if (cancelled()) {
+            was_cancelled = true;
+            break;
+        }
         const bool frozen   = in_call || inject_i < inject.size() || want_eotr;
         const bool in_audio = !frozen && ai < n_frames;
         const bool in_ext   = !frozen && !in_audio;
@@ -869,6 +987,10 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         llama_token force = -1;
         if (inject_i < inject.size()) {
             force = inject[inject_i++];
+        } else if (!want_eotr && n_tool_rounds >= n_tool_rounds_max) {
+            // Keep the secondary function channel quiet after a completed tool
+            // round while leaving the text/TTS channel free to answer.
+            force = tok_pad;
         }
 
         const float * a = in_audio ? aud.data() + (size_t) ai * n_embd : nullptr;
@@ -930,7 +1052,16 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         // ------------------------------------------------ function channel
         if (has_fhead) {
             const llama_token f = last_func;
-            if (f == fhead.tok_sotc) {
+            if (f == fhead.tok_sotc && n_tool_errors >= n_tool_errors_max) {
+                in_call = false;
+                if (!tool_circuit_open) {
+                    tool_circuit_open = true;
+                    LOG_WRN("frame %d: tool circuit opened after %d consecutive errors; speaking without more tools\n",
+                            t, n_tool_errors);
+                    ev.emit(json{{"kind", "warning"}, {"t", t},
+                                 {"message", "tool circuit opened after repeated errors"}});
+                }
+            } else if (f == fhead.tok_sotc) {
                 in_call = true;
                 n_wait  = 0;
                 call_buf.clear();
@@ -944,6 +1075,9 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
 
                 std::string answer = on_tool_call ? on_tool_call(call_buf) : std::string();
                 if (!answer.empty()) {
+                    ++n_tool_rounds;
+                    n_tool_errors = answer.find("\"error\"") != std::string::npos
+                        ? n_tool_errors + 1 : 0;
                     if (answer.compare(0, 15, "<TOOL_RESPONSE>") != 0) {
                         answer = "<TOOL_RESPONSE>[" + answer + "]</TOOL_RESPONSE>";
                     }
@@ -996,6 +1130,14 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
                         in_audio ? n_frames - ai : n_extra_max - n_ext);
         }
 
+        if (cancelled()) {
+            was_cancelled = true;
+            break;
+        }
+        if (!stream_audio(false)) {
+            return false;
+        }
+
         if (is_repeating || (in_ext && n_pad_streak >= (quiet_env > 0 ? quiet_env : n_quiet_frames))) {
             break;
         }
@@ -1018,7 +1160,7 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
     // on the codec silence latent. Pauses between sentences hold cos >= 0.99 for
     // up to ~7 frames, so it takes a good deal longer than that to call it.
     int n_drain = 0;
-    if (tts) {
+    if (tts && !was_cancelled) {
         const int64_t t_drain = ggml_time_ms();
         // The speech channel lags the text channel, so at the moment the llm
         // stops the tts may not have started the last sentence - or any of it,
@@ -1046,6 +1188,10 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         drain_cap = std::min(drain_cap, std::max(0, tts_cap - voicechat_tts_n_frames(tts) - 1));
         int n_silent = 0;
         for (; n_drain < drain_cap; ++n_drain) {
+            if (cancelled()) {
+                was_cancelled = true;
+                break;
+            }
             tts_feed(tok_pad);
             n_silent = voicechat_tts_silence_cos(tts) >= silence_cos ? n_silent + 1 : 0;
             // text still waiting in the queue is speech that has not been said
@@ -1055,6 +1201,9 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
             }
             if ((n_drain % 5) == 0) {
                 ev.progress(t, "drain", n_drain_quiet - n_silent);
+            }
+            if (!stream_audio(false)) {
+                return false;
             }
         }
         if (n_silent < n_drain_quiet) {
@@ -1084,8 +1233,19 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         result["tool_calls"] = calls;
     }
 
+    if (was_cancelled) {
+        tts_q.clear();
+        result["cancelled"] = true;
+        LOG_INF("turn %d cancelled at frame %d\n", n_turns, t);
+        return true;
+    }
+
+    if (!stream_audio(true)) {
+        return false;
+    }
+
     // ----------------------------------------------------------------- wav
-    if (tts && !out_wav.empty()) {
+    if (tts && !out_wav.empty() && stream_frames <= 0) {
         const int64_t t_wav = ggml_time_ms();
         const int n_have = voicechat_tts_n_frames(tts);
         // With the barge-in guard the agent sits silent through the whole
@@ -1096,6 +1256,9 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         if (tts_first_tok > tts_first) {
             first = std::max(tts_first, tts_first_tok - 6);
         }
+        if (n_have <= first) {
+            return true;
+        }
         if (voicechat_tts_write_wav(tts, out_wav.c_str(), first, n_have - first)) {
             ev.emit(json{{"kind", "audio"}, {"turn", n_turns}, {"path", out_wav},
                          {"frames", n_have - first},
@@ -1105,6 +1268,8 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         } else {
             ev.error("could not write " + out_wav);
         }
+    } else if (stream_sequence > 0) {
+        result["audio_parts"] = stream_sequence;
     }
     return true;
 }
@@ -1121,34 +1286,82 @@ static json parse_line(const std::string & line, bool & ok) {
     }
 }
 
+static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out);
+
+struct vc_command_queue {
+    std::mutex              mutex;
+    std::condition_variable ready;
+    std::deque<json>        items;
+    bool                    done = false;
+
+    void push(json cmd) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            items.push_back(std::move(cmd));
+        }
+        ready.notify_one();
+    }
+
+    bool pop(json & cmd, const std::function<bool()> & interrupted = {}) {
+        std::unique_lock<std::mutex> lock(mutex);
+        ready.wait(lock, [&]() { return done || !items.empty() || (interrupted && interrupted()); });
+        if (interrupted && interrupted()) {
+            return false;
+        }
+        if (items.empty()) {
+            return false;
+        }
+        cmd = std::move(items.front());
+        items.pop_front();
+        return true;
+    }
+
+    void wake() {
+        ready.notify_all();
+    }
+
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            done = true;
+        }
+        ready.notify_all();
+    }
+};
+
 // stdin: one command object per line. stdout: one event object per line.
 //
 //   {"cmd":"system","text":"..."}                  before the first turn only
-//   {"cmd":"turn","audio":"in.wav","out":"out.wav"}
+//   {"cmd":"turn","audio":"in.wav","out":"out.wav","stream_frames":16,"initial_stream_frames":24}
+//   {"cmd":"cancel_turn","turn":1}                 while a turn is running
 //   {"cmd":"tool_response","text":"..."}           only while a call is pending
-//   {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
-static int vc_serve(vc_session & sess) {
-    // Answering a tool call is the one place the loop needs the driver mid-turn,
-    // so it reads the next line itself. Everything stays single threaded: the
-    // driver is blocked on our events anyway.
-    sess.on_tool_call = [&sess](const std::string & call) -> std::string {
+//   {"cmd":"reset_system"} {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
+static int vc_serve_worker(vc_session & sess, vc_command_queue & commands,
+                           std::atomic<int> & active_turn, std::atomic<int> & cancel_turn) {
+    bool stop_requested = false;
+    sess.is_cancelled = [&cancel_turn](int turn) {
+        return cancel_turn.load(std::memory_order_relaxed) == turn;
+    };
+    sess.on_tool_call = [&](const std::string & call) -> std::string {
         (void) call;
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            if (line.empty()) {
-                continue;
-            }
-            bool ok = false;
-            const json cmd = parse_line(line, ok);
-            if (!ok) {
+        json cmd;
+        const int turn = active_turn.load(std::memory_order_relaxed);
+        while (commands.pop(cmd, [&]() {
+            return cancel_turn.load(std::memory_order_relaxed) == turn;
+        })) {
+            const std::string c = cmd.value("cmd", "");
+            if (c == "__bad_json") {
                 sess.ev.error("bad json while a tool call was pending");
                 continue;
             }
-            const std::string c = cmd.value("cmd", "");
             if (c == "tool_response") {
                 return cmd.value("text", "");
             }
             if (c == "tool_skip") {
+                return "";
+            }
+            if (c == "quit" || c == "exit") {
+                stop_requested = true;
                 return "";
             }
             sess.ev.error("expected tool_response, got '" + c + "'");
@@ -1164,19 +1377,17 @@ static int vc_serve(vc_session & sess) {
         {"frame_rate",    12.5},
     });
 
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) {
-            continue;
-        }
-        bool ok = false;
-        const json cmd = parse_line(line, ok);
-        if (!ok) {
+    json cmd;
+    while (!stop_requested && commands.pop(cmd)) {
+        const std::string c = cmd.value("cmd", "");
+        if (c == "__bad_json") {
             sess.ev.error("bad json: " + cmd.value("error", ""));
             continue;
         }
-
-        const std::string c = cmd.value("cmd", "");
+        if (c == "__cancel_idle") {
+            sess.ev.error("no active turn to cancel");
+            continue;
+        }
         if (c == "quit" || c == "exit") {
             break;
         }
@@ -1187,6 +1398,14 @@ static int vc_serve(vc_session & sess) {
         if (c == "reset") {
             sess.reset();
             sess.ev.emit(json{{"kind", "reset"}, {"t", sess.t}});
+            continue;
+        }
+        if (c == "reset_system") {
+            if (!sess.reset_system()) {
+                sess.ev.error("no system checkpoint to reset to");
+                continue;
+            }
+            sess.ev.emit(json{{"kind", "reset_system"}, {"t", sess.t}});
             continue;
         }
         if (c == "system") {
@@ -1201,19 +1420,39 @@ static int vc_serve(vc_session & sess) {
             sess.ev.emit(json{{"kind", "system"}, {"t", sess.t}});
             continue;
         }
+        if (c == "say") {
+            const std::string text = cmd.value("text", "");
+            const std::string out  = cmd.value("out", "");
+            if (text.empty() || out.empty()) {
+                sess.ev.error("say needs text and out");
+                continue;
+            }
+            if (!vc_say(sess, text, std::max(1, cmd.value("pace", 1)), out)) {
+                sess.ev.error("say failed");
+                continue;
+            }
+            sess.ev.emit(json{{"kind", "audio"}, {"path", out}, {"source", "say"}});
+            continue;
+        }
         if (c == "turn") {
             const std::string wav = cmd.value("audio", "");
             if (wav.empty()) {
                 sess.ev.error("turn without an audio path");
                 continue;
             }
+            cancel_turn.store(0, std::memory_order_relaxed);
+            active_turn.store(sess.n_turns + 1, std::memory_order_relaxed);
             json res;
-            if (!sess.run_turn(wav, cmd.value("out", ""), res)) {
+            if (!sess.run_turn(wav, cmd.value("out", ""), std::max(0, cmd.value("stream_frames", 0)),
+                               std::max(0, cmd.value("initial_stream_frames", 0)), res)) {
                 sess.ev.emit(json{{"kind", "turn_end"}, {"turn", sess.n_turns},
                                   {"text", ""}, {"failed", true}});
-                continue;
+            } else {
+                sess.ev.emit(res);
             }
-            sess.ev.emit(res);
+            const int finished = active_turn.exchange(0, std::memory_order_relaxed);
+            int expected = finished;
+            cancel_turn.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
             continue;
         }
         sess.ev.error("unknown command '" + c + "'");
@@ -1221,6 +1460,62 @@ static int vc_serve(vc_session & sess) {
 
     sess.ev.emit(json{{"kind", "bye"}, {"turns", sess.n_turns}, {"t", sess.t}});
     return 0;
+}
+
+static int vc_serve(vc_session & sess) {
+    vc_command_queue commands;
+    std::atomic<int> active_turn{0};
+    std::atomic<int> cancel_turn{0};
+    int rc = 0;
+
+    std::thread worker([&]() {
+        rc = vc_serve_worker(sess, commands, active_turn, cancel_turn);
+    });
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        bool ok = false;
+        json cmd = parse_line(line, ok);
+        if (!ok) {
+            cmd["cmd"] = "__bad_json";
+            commands.push(std::move(cmd));
+            continue;
+        }
+
+        const std::string c = cmd.value("cmd", "");
+        if (c == "cancel_turn") {
+            const int turn = cmd.value("turn", active_turn.load(std::memory_order_relaxed));
+            if (turn > 0) {
+                cancel_turn.store(turn, std::memory_order_relaxed);
+                commands.wake();
+            } else {
+                commands.push(json{{"cmd", "__cancel_idle"}});
+            }
+            continue;
+        }
+
+        if (c == "quit" || c == "exit") {
+            const int turn = active_turn.load(std::memory_order_relaxed);
+            if (turn > 0) {
+                cancel_turn.store(turn, std::memory_order_relaxed);
+                commands.wake();
+            }
+            commands.push(std::move(cmd));
+            break;
+        }
+        commands.push(std::move(cmd));
+    }
+
+    const int turn = active_turn.load(std::memory_order_relaxed);
+    if (turn > 0) {
+        cancel_turn.store(turn, std::memory_order_relaxed);
+    }
+    commands.close();
+    worker.join();
+    return rc;
 }
 
 // ------------------------------------------------------------------- main
@@ -1249,7 +1544,7 @@ static void show_usage(int /*argc*/, char ** argv) {
         "  llm at all, which is how you make an English test clip without a mic.\n"
         "  --serve keeps the process and the conversation alive and speaks json:\n"
         "    in   {\"cmd\":\"system\",\"text\":...} {\"cmd\":\"turn\",\"audio\":...,\"out\":...}\n"
-        "         {\"cmd\":\"tool_response\",\"text\":...} {\"cmd\":\"reset\"} {\"cmd\":\"quit\"}\n"
+        "         {\"cmd\":\"tool_response\",\"text\":...} {\"cmd\":\"reset_system\"} {\"cmd\":\"reset\"} {\"cmd\":\"quit\"}\n"
         "    out  ready, turn_start, assistant_text_delta, function_delta,\n"
         "         tool_call, audio, turn_end, progress, error\n\n",
         argv[0], argv[0], argv[0]);
@@ -1278,6 +1573,7 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     toks.push_back(llama_vocab_eos(sess.vocab));
     LOG_INF("say: %d tokens at 1 per %d frames\n", (int) toks.size(), pace);
 
+    const int first = voicechat_tts_n_frames(sess.tts);
     for (llama_token tok : toks) {
         sess.tts_feed(tok);
         for (int i = 1; i < pace; ++i) {
@@ -1293,7 +1589,7 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
             break;
         }
     }
-    return voicechat_tts_write_wav(sess.tts, out.c_str(), 0, -1);
+    return voicechat_tts_write_wav(sess.tts, out.c_str(), first, -1);
 }
 
 // out.wav -> out-2.wav for the second turn of a one-shot run
@@ -1405,7 +1701,7 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; rc == 0 && i < params.image.size(); ++i) {
             json res;
             const std::string out = tts_path.empty() ? "" : numbered(tts_out, (int) i + 1);
-            if (!sess.run_turn(params.image[i], out, res)) {
+            if (!sess.run_turn(params.image[i], out, 0, 0, res)) {
                 rc = 1;
             }
         }

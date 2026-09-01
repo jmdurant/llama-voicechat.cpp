@@ -30,6 +30,11 @@ float voicechat_tts_silence_cos(const voicechat_tts * tts);
 // range of this counter it spans.
 int voicechat_tts_n_frames(const voicechat_tts * tts);
 
+// Save and restore the current generation state. Cache rows after the saved
+// position are overwritten when generation resumes.
+void voicechat_tts_checkpoint(voicechat_tts * tts);
+bool voicechat_tts_reset_to_checkpoint(voicechat_tts * tts);
+
 // decode frames [first, first+count) and write a 16-bit PCM wav; count < 0
 // means "to the end". `first` drops frames off the front: the system prompt
 // rides the same timeline and its frames are conditioning, not speech, and in
