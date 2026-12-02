@@ -8,6 +8,10 @@
 
 ---
 
+## Commits and pushes to this fork
+
+For `jmdurant/llama-voicechat.cpp`, the repository owner can explicitly authorize an agent to commit and push to the fork. This authorization allows the agent to write a concise commit message with an `Assisted-by: <assistant name>` trailer and push to the approved fork branch. It takes precedence over the commit and push restrictions below for that action. The upstream contribution rules apply to upstream submissions.
+
 ## Guidelines for Contributors
 
 A PR represents a long-term commitment - maintainers must review, integrate, and support your code indefinitely. What matters is not who typed the code but whether a human understands it, has the domain expertise behind it, and will maintain it.
