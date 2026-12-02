@@ -398,7 +398,8 @@ mode; every log line stays on stderr):
 {"cmd":"turn","audio":"in.wav","out":"out.wav","stream_frames":16,"initial_stream_frames":24}
 {"cmd":"cancel_turn","turn":1}
 {"cmd":"say","text":"Hello","out":"hello.wav"}
-{"cmd":"tool_response","text":"{...}"}         while a call is pending
+{"cmd":"tool_response","call_id":1,"text":"{...}"}
+{"cmd":"tool_skip","call_id":1}
 {"cmd":"reset_system"} {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
 ```
 
@@ -431,6 +432,9 @@ prompt.
 `cancel_turn` cooperatively stops the matching active turn between inference or
 speech-generation steps. Its `turn_end` event includes `"cancelled":true`; the
 partial turn remains on the conversation timeline, but no more audio is written.
+
+`say` writes a standalone clip and restores the conversation's speech state.
+It rejects text and pacing that cannot fit in the remaining speech cache.
 
 `--session-seconds` (default 180) caps the timeline; it sizes the tts kv cache
 (~126 KiB per frame) and has to fit in the llm context.
@@ -518,6 +522,9 @@ the frames go by:
    command; `--tool-response` in one-shot mode) and it is spliced into the
    function channel one token per frame, overriding the head
 4. one more frozen frame for the model's own `eotr`, then the audio resumes
+
+In `--serve`, echo the `call_id` from `tool_call` in `tool_response` or
+`tool_skip`. IDs increase across resets. Replies for other calls are rejected.
 
 The tts is not stepped at all over that region, so the gap is simply not in the
 wav - the same thing the reference does afterwards with `splice_fc_audio_gap`.

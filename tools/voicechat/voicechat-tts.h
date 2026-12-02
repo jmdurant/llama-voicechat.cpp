@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <random>
+#include <vector>
 
 struct voicechat_tts;
 
@@ -29,11 +32,18 @@ float voicechat_tts_silence_cos(const voicechat_tts * tts);
 // how many frames have been generated so far; a session marks a turn by the
 // range of this counter it spans.
 int voicechat_tts_n_frames(const voicechat_tts * tts);
+int voicechat_tts_remaining_frames(const voicechat_tts * tts);
 
-// Save and restore the current generation state. Cache rows after the saved
-// position are overwritten when generation resumes.
-void voicechat_tts_checkpoint(voicechat_tts * tts);
-bool voicechat_tts_reset_to_checkpoint(voicechat_tts * tts);
+struct voicechat_tts_state {
+    int pos = -1;
+    std::size_t n_frames = 0;
+    std::vector<int32_t> prev_code;
+    std::mt19937 rng;
+};
+
+// Restore an earlier position on the current timeline.
+voicechat_tts_state voicechat_tts_get_state(const voicechat_tts * tts);
+bool voicechat_tts_restore_state(voicechat_tts * tts, const voicechat_tts_state & state);
 
 // decode frames [first, first+count) and write a 16-bit PCM wav; count < 0
 // means "to the end". `first` drops frames off the front: the system prompt
