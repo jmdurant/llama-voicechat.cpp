@@ -41,9 +41,24 @@ struct voicechat_tts_state {
     std::mt19937 rng;
 };
 
+struct voicechat_tts_isolated {
+    voicechat_tts_state saved;
+    int backup_frames = 0;
+    int max_frames = 0;
+    std::vector<uint8_t> kv_backup;
+    std::vector<std::vector<int32_t>> saved_frames;
+    std::vector<int32_t> saved_frame_toks;
+};
+
 // Restore an earlier position on the current timeline.
 voicechat_tts_state voicechat_tts_get_state(const voicechat_tts * tts);
 bool voicechat_tts_restore_state(voicechat_tts * tts, const voicechat_tts_state & state);
+
+// Run standalone synthesis against the warmup-only speaker cache and restore
+// the conversation timeline afterward.
+int  voicechat_tts_isolated_capacity(const voicechat_tts * tts);
+bool voicechat_tts_begin_isolated(voicechat_tts * tts, int max_frames, voicechat_tts_isolated & state);
+bool voicechat_tts_end_isolated(voicechat_tts * tts, voicechat_tts_isolated & state);
 
 // decode frames [first, first+count) and write a 16-bit PCM wav; count < 0
 // means "to the end". `first` drops frames off the front: the system prompt

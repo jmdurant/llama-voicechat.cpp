@@ -429,12 +429,15 @@ the matching speech-generator state. It preserves loaded weights and the
 system-prefix cache. `reset` clears the whole timeline, including the system
 prompt.
 
-`cancel_turn` cooperatively stops the matching active turn between inference or
-speech-generation steps. Its `turn_end` event includes `"cancelled":true`; the
-partial turn remains on the conversation timeline, but no more audio is written.
+`cancel_turn` cooperatively stops the matching active (or queued) turn between
+inference or speech-generation steps and rolls the LLM and TTS state back to the
+pre-turn checkpoint. Its `turn_end` event includes `"cancelled":true`; no more
+audio is written. A `cancel_turn` that misses an already-finished turn emits a
+non-fatal `warning` (`"code":"cancel_idle"`).
 
-`say` writes a standalone clip and restores the conversation's speech state.
-It rejects text and pacing that cannot fit in the remaining speech cache.
+`say` synthesizes a standalone clip against the warmup-only speaker cache and
+restores the conversation's speech KV cache and state afterward. It rejects text
+and pacing that cannot fit in the speech cache capacity.
 
 `--session-seconds` (default 180) caps the timeline; it sizes the tts kv cache
 (~126 KiB per frame) and has to fit in the llm context.

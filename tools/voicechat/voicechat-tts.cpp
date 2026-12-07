@@ -1075,11 +1075,11 @@ void voicechat_tts::generate_codes(const float * h_cond, const float * h_uncond,
             float best_d = 1e30f;
             for (int c = 0; c < n_codebook; ++c) {
                 const float * e = embs + (size_t) c * n_latent;
-                double dot = 0.0;
+                float dot = 0.0f;
                 for (int j = 0; j < n_latent; ++j) {
-                    dot += (double) e[j] * r[j];
+                    dot += e[j] * r[j];
                 }
-                const float d = n2[c] - 2.0f * (float) dot;
+                const float d = n2[c] - 2.0f * dot;
                 if (d < best_d) {
                     best_d = d;
                     best_c = c;
@@ -1313,15 +1313,19 @@ int voicechat_tts_n_frames(const voicechat_tts * tts) {
 }
 
 int voicechat_tts_remaining_frames(const voicechat_tts * tts) {
-    return tts->n_ctx - tts->pos;
+    return tts ? std::max(0, tts->n_ctx - tts->pos) : 0;
 }
 
 voicechat_tts_state voicechat_tts_get_state(const voicechat_tts * tts) {
+    if (!tts) {
+        return {};
+    }
     return {tts->pos, tts->frames.size(), tts->prev_code, tts->rng};
 }
 
 bool voicechat_tts_restore_state(voicechat_tts * tts, const voicechat_tts_state & state) {
-    if (state.pos < 0 || state.pos > tts->pos || state.n_frames > tts->frames.size()) {
+    if (!tts || state.pos < tts->n_prompt || state.pos > tts->pos ||
+        state.n_frames > tts->frames.size() || state.prev_code.size() != (size_t) tts->n_quant) {
         return false;
     }
     tts->pos       = state.pos;
@@ -1329,6 +1333,78 @@ bool voicechat_tts_restore_state(voicechat_tts * tts, const voicechat_tts_state 
     tts->rng       = state.rng;
     tts->frames.resize(state.n_frames);
     tts->frame_toks.resize(state.n_frames);
+    return true;
+}
+
+int voicechat_tts_isolated_capacity(const voicechat_tts * tts) {
+    return tts ? std::max(0, tts->n_ctx - tts->n_prompt) : 0;
+}
+
+bool voicechat_tts_begin_isolated(voicechat_tts * tts, int max_frames, voicechat_tts_isolated & state) {
+    if (!tts || max_frames <= 0 || tts->n_prompt + max_frames > tts->n_ctx) {
+        return false;
+    }
+    state = {};
+    state.saved = voicechat_tts_get_state(tts);
+    state.max_frames = max_frames;
+    state.backup_frames = std::min(std::max(0, tts->pos - tts->n_prompt), max_frames);
+
+    if (state.backup_frames > 0) {
+        const size_t row_bytes = tts->cache_k[0]->nb[1];
+        const size_t slice_bytes = (size_t) state.backup_frames * row_bytes;
+        state.kv_backup.resize((size_t) tts->n_layer * 4 * slice_bytes);
+        uint8_t * dst = state.kv_backup.data();
+        for (int il = 0; il < tts->n_layer; ++il) {
+            for (int b = 0; b < 2; ++b) {
+                const size_t off = (size_t) (b * tts->n_ctx + tts->n_prompt) * row_bytes;
+                ggml_backend_tensor_get(tts->cache_k[il], dst, off, slice_bytes);
+                dst += slice_bytes;
+                ggml_backend_tensor_get(tts->cache_v[il], dst, off, slice_bytes);
+                dst += slice_bytes;
+            }
+        }
+    }
+
+    state.saved_frames = std::move(tts->frames);
+    state.saved_frame_toks = std::move(tts->frame_toks);
+    tts->frames.clear();
+    tts->frame_toks.clear();
+    tts->frames.push_back(tts->silence);
+    tts->frame_toks.push_back(-1);
+    tts->pos = tts->n_prompt;
+    tts->prev_code.assign(tts->n_quant, tts->speech_pad);
+    return true;
+}
+
+bool voicechat_tts_end_isolated(voicechat_tts * tts, voicechat_tts_isolated & state) {
+    if (!tts || state.saved.pos < tts->n_prompt ||
+        state.saved.prev_code.size() != (size_t) tts->n_quant) {
+        return false;
+    }
+    if (state.backup_frames > 0) {
+        const size_t row_bytes = tts->cache_k[0]->nb[1];
+        const size_t slice_bytes = (size_t) state.backup_frames * row_bytes;
+        if (state.kv_backup.size() != (size_t) tts->n_layer * 4 * slice_bytes) {
+            return false;
+        }
+        const uint8_t * src = state.kv_backup.data();
+        for (int il = 0; il < tts->n_layer; ++il) {
+            for (int b = 0; b < 2; ++b) {
+                const size_t off = (size_t) (b * tts->n_ctx + tts->n_prompt) * row_bytes;
+                ggml_backend_tensor_set(tts->cache_k[il], src, off, slice_bytes);
+                src += slice_bytes;
+                ggml_backend_tensor_set(tts->cache_v[il], src, off, slice_bytes);
+                src += slice_bytes;
+            }
+        }
+    }
+
+    tts->frames     = std::move(state.saved_frames);
+    tts->frame_toks = std::move(state.saved_frame_toks);
+    tts->pos        = state.saved.pos;
+    tts->prev_code  = state.saved.prev_code;
+    tts->rng        = state.saved.rng;
+    state.kv_backup.clear();
     return true;
 }
 
@@ -1344,6 +1420,8 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
     // few frames of run-up that are dropped again; that is the same trick
     // codec_decode uses for its own chunking, and 8 frames is its overlap.
     const int lead = std::min(first, 8);
+    // keep 1 trailing frame when available so the ISTFT overlap-add has right context
+    const int tail = (first + T < n_have) ? 1 : 0;
 
     // VC_TTS_DUMP_CODES=<file> writes the raw frame codes for offline analysis
     if (const char * dump = getenv("VC_TTS_DUMP_CODES")) {
@@ -1360,8 +1438,9 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
     }
 
     // control codes never reach the codec: replace them with the silence frame
-    std::vector<float> lat((size_t) (lead + T) * tts->n_latent);
-    for (int t = 0; t < lead + T; ++t) {
+    const int n_dec = lead + T + tail;
+    std::vector<float> lat((size_t) n_dec * tts->n_latent);
+    for (int t = 0; t < n_dec; ++t) {
         std::vector<int32_t> code = tts->frames[first - lead + t];
         for (int q = 0; q < tts->n_quant; ++q) {
             if (code[q] >= tts->n_codebook) {
@@ -1371,20 +1450,22 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
         tts->depthsum(code.data(), lat.data() + (size_t) t * tts->n_latent);
     }
 
-    std::vector<float> spec = codec_decode(tts, lat, lead + T);
-    if (lead > 0) {
-        int up_total = 1;
-        for (int r : tts->dec_rates) {
-            up_total *= r;
-        }
-        spec.erase(spec.begin(), spec.begin() + (size_t) lead * up_total * (tts->n_fft + 2));
+    std::vector<float> spec_all = codec_decode(tts, lat, n_dec);
+    int up_total = 1;
+    for (int r : tts->dec_rates) {
+        up_total *= r;
     }
 
     // istft: irfft(16), value clamp to the periodic hann window, overlap-add
     // with hop 4, window envelope normalization, edge pad trim
     const int n_fft = tts->n_fft, hop = tts->hop;
     const int n_bins = n_fft / 2 + 1;
-    const int Ts  = (int) (spec.size() / (n_fft + 2));
+    const int n_spec = n_fft + 2;
+    const int istft_overlap = std::max(1, n_fft / hop);
+    const int istft_lead = std::min(lead * up_total, istft_overlap);
+    const int istft_tail = std::min(tail * up_total, istft_overlap);
+    const int spec_start = lead * up_total - istft_lead;
+    const int Ts  = istft_lead + T * up_total + istft_tail;
     const int pad = (n_fft - hop) / 2;
     const int full = (Ts - 1) * hop + n_fft;
 
@@ -1398,7 +1479,7 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
     std::vector<float> re(n_bins), im(n_bins);
 
     for (int t = 0; t < Ts; ++t) {
-        const float * fr = spec.data() + (size_t) t * (n_fft + 2);
+        const float * fr = spec_all.data() + (size_t) (spec_start + t) * n_spec;
         for (int b = 0; b < n_bins; ++b) {
             // soft magnitude cap at 100: mag = 100 * exp(-softplus(log(100) - x))
             const float mag = 100.0f * expf(-softplus(logm - fr[b]));
@@ -1420,11 +1501,12 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
         }
     }
 
-    const int out_len = full - 2 * pad;
+    const int out_start = pad + istft_lead * hop;
+    const int out_len = T * up_total * hop;
     std::vector<int16_t> pcm(out_len);
     for (int i = 0; i < out_len; ++i) {
-        const float e = env[pad + i];
-        float s = e > 1e-11f ? wav[pad + i] / e : 0.0f;
+        const float e = env[out_start + i];
+        float s = e > 1e-11f ? wav[out_start + i] / e : 0.0f;
         s = std::min(std::max(s, -1.0f), 1.0f);
         pcm[i] = (int16_t) lrintf(s * 32767.0f);
     }
