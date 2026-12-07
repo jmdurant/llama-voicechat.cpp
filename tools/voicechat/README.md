@@ -398,7 +398,7 @@ mode; every log line stays on stderr):
 {"cmd":"turn","audio":"in.wav","out":"out.wav","stream_frames":16,"initial_stream_frames":24}
 {"cmd":"cancel_turn","turn":1}
 {"cmd":"say","text":"Hello","out":"hello.wav"}
-{"cmd":"tool_response","call_id":1,"text":"{...}"}
+{"cmd":"tool_response","call_id":1,"text":"{...}","is_error":false}
 {"cmd":"tool_skip","call_id":1}
 {"cmd":"reset_system"} {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
 ```
@@ -440,7 +440,8 @@ restores the conversation's speech KV cache and state afterward. It rejects text
 and pacing that cannot fit in the speech cache capacity.
 
 `--session-seconds` (default 180) caps the timeline; it sizes the tts kv cache
-(~252 KiB per frame) and has to fit in the llm context.
+(~252 KiB per frame) and automatically sizes the LLM context (`n_ctx`) and
+single-frame batch (`n_batch`/`n_ubatch` = 16) unless overridden with `-c`/`-b`.
 
 `--system-cache <dir>` (or `VC_SYSTEM_CACHE`) persists the post-system-prompt
 LLM and TTS prefix checkpoint to disk, keyed by model/TTS file metadata, seed,
@@ -510,8 +511,9 @@ All of them are no-ops when unset.
 | `VC_PACE_DUMP=1` | one line per speech frame, for tts pacing |
 | `VC_TTS_DEBUG=1` | MoG sampler, per unmask iteration |
 | `VC_TTS_DUMP_CODES=<file>` | raw frame codes plus the text token per frame |
-| `VC_MAX_TOOL_ROUNDS=<n>` | completed function-call rounds allowed in one caller turn (default `1`; one round may contain parallel calls) |
+| `VC_MAX_TOOL_ROUNDS=<n>` | completed non-error function-call rounds allowed in one caller turn (default `1`; one round may contain parallel calls) |
 | `VC_MAX_TOOL_ERRORS=<n>` | consecutive error responses before the function channel circuit opens (default `2`) |
+| `VC_SYSTEM_CACHE=<dir>` | persistent cache directory for post-system-prompt LLM + TTS checkpoints |
 
 ### Tool calls in one pass
 
