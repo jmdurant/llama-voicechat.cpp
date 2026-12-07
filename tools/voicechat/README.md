@@ -468,13 +468,13 @@ llama-voicechat -m nemotron_voicechat_11b-stt-llm-Q4_0.gguf \
   --tts voicechat-tts-Q4_0.gguf \
   --serve --device CUDA0 --tts-device CUDA0 -ngl 99 \
   --session-seconds 240 --tts-seconds 120 --extra-decoding-seconds 30 \
-  -ctk q8_0 -ctv q8_0 --system-cache /path/to/cache
+  --system-cache /path/to/cache
 ```
 
 Key levers:
 - Auto-sized `n_ctx` (`3072` for 240 s) and `n_batch`/`n_ubatch` = 16 save ~3.1 GiB over the 131k default.
 - `--tts-seconds 120` with `feed_tts = false` during system conditioning cuts the TTS KV cache to ~379 MiB (1541 frames) while keeping 2 full minutes of spoken audio.
-- `-ctk q8_0 -ctv q8_0` halves the LLM KV cache (~150 MiB saved).
+- Default F16 LLM KV cache fits comfortably because the Nemotron-Nano-9B-v2 hybrid backbone has only 4 attention layers (~48 MiB total KV); `-ctk q8_0 -ctv q8_0` is optional if you need an extra ~24 MiB of headroom.
 - Keep `--mmproj` on GPU (do not pass `--no-mmproj-offload`): the causal FastConformer graph relies on GPU execution for accurate audio perception.
 
 ### Where a turn ends
