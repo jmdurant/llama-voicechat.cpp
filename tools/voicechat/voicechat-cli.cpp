@@ -2035,6 +2035,9 @@ int main(int argc, char ** argv) {
     int   say_pace        = 1;
     bool  serve           = false;
     bool  user_set_temp   = false;
+    bool  user_set_ctx    = false;
+    bool  user_set_batch  = false;
+    bool  user_set_fit    = false;
     float extra_seconds   = 50.0f;   // cap on decoding past the audio
     float session_seconds = 180.0f;  // cap on the whole timeline; sizes the tts cache
     {
@@ -2069,6 +2072,13 @@ int main(int argc, char ** argv) {
             } else {
                 if (strcmp(argv[i], "--temp") == 0 || strcmp(argv[i], "--temperature") == 0) {
                     user_set_temp = true;
+                } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--ctx-size") == 0) {
+                    user_set_ctx = true;
+                } else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--batch-size") == 0 ||
+                           strcmp(argv[i], "-ub") == 0 || strcmp(argv[i], "--ubatch-size") == 0) {
+                    user_set_batch = true;
+                } else if (strcmp(argv[i], "-fit") == 0 || strcmp(argv[i], "--fit") == 0) {
+                    user_set_fit = true;
                 }
                 args.push_back(argv[i]);
             }
@@ -2091,6 +2101,20 @@ int main(int argc, char ** argv) {
         params.sampling.temp = 0.0f;
     }
 
+    const int n_frames_cap = std::max(64, (int) (session_seconds * 12.5f));
+    // Size the LLM context and batch to the actual 12.5 Hz single-frame timeline
+    // instead of the model's 131k training context and 2048/512 default batch.
+    if (!user_set_ctx) {
+        params.n_ctx = ((n_frames_cap + 255) / 256) * 256;
+    }
+    if (!user_set_batch) {
+        params.n_batch  = 16;
+        params.n_ubatch = 16;
+    }
+    if (!user_set_fit) {
+        params.fit_params = false;
+    }
+
     common_init();
 
     if (params.mmproj.path.empty() || (!serve && say_text.empty() && params.image.empty())) {
@@ -2103,7 +2127,7 @@ int main(int argc, char ** argv) {
     sess.ev.as_json       = serve;
     sess.system_cache_dir = sys_cache;
     sess.n_extra_max      = std::max(1, (int) (extra_seconds * 12.5f));
-    sess.n_frames_max     = std::max(64, (int) (session_seconds * 12.5f));
+    sess.n_frames_max     = n_frames_cap;
 
     if (!sess.init(params, tts_path, tts_device)) {
         return 1;
