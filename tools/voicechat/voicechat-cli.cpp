@@ -395,7 +395,10 @@ struct vc_session {
     int   n_eos_settle   = 8;     // silent frames before an eos may reach the tts
     float silence_cos    = 0.99f;
     int   n_frames_max   = 2250;  // hard cap on the timeline; sizes the tts cache
+    int   tts_frames_cap = 0;     // optional explicit tts kv cache frame cap
     int   tts_cap        = 0;     // frames the tts kv cache can hold, set by init_tts
+    int   cache_type_k   = GGML_TYPE_F16;
+    int   cache_type_v   = GGML_TYPE_F16;
 
     // A degenerate model does not only stutter single words: with a persona
     // prompt it will happily loop a whole paragraph. Three copies is the bar for
@@ -563,8 +566,10 @@ bool vc_session::init(common_params & params, const std::string & tts_gguf, cons
     if (tts_device.empty() && !params.devices.empty() && params.devices[0]) {
         tts_device = ggml_backend_dev_name(params.devices[0]);
     }
-    tts_threads = params.cpuparams.n_threads;
-    tts_seed    = params.sampling.seed == LLAMA_DEFAULT_SEED ? 42 : (uint32_t) params.sampling.seed;
+    tts_threads  = params.cpuparams.n_threads;
+    tts_seed     = params.sampling.seed == LLAMA_DEFAULT_SEED ? 42 : (uint32_t) params.sampling.seed;
+    cache_type_k = (int) params.cache_type_k;
+    cache_type_v = (int) params.cache_type_v;
     if (!tts_path.empty() && !init_tts()) {
         return false;
     }
@@ -575,10 +580,7 @@ bool vc_session::init(common_params & params, const std::string & tts_gguf, cons
 }
 
 bool vc_session::init_tts() {
-    // The speech channel runs on non-frozen frames plus per-turn drain tails.
-    // Two drain windows past n_frames_max leave ample headroom without doubling
-    // the full timeline's KV cache on smaller GPUs.
-    tts_cap = n_frames_max + 2 * n_drain_max;
+    tts_cap = tts_frames_cap > 0 ? tts_frames_cap : n_frames_max + 2 * n_drain_max;
     tts = voicechat_tts_init(tts_path.c_str(), tts_device.c_str(), tts_threads, tts_cap, tts_seed);
     return tts != nullptr;
 }
@@ -881,11 +883,14 @@ static const uint32_t VC_SYS_CACHE_MAGIC = 0x56435331u; // "VCS1"
 std::string vc_session::system_cache_path(const std::string & prompt) const {
     uint64_t h1 = 14695981039346656037ull;
     uint64_t h2 = 0x9e3779b97f4a7c15ull;
-    hash_str(h1, h2, "vc-syscache-v1");
+    hash_str(h1, h2, "vc-syscache-v2");
     hash_file_meta(h1, h2, model_path);
     if (has_fhead) {
         hash_file_meta(h1, h2, fhead_path);
     }
+    const int32_t kv_types[2] = { cache_type_k, cache_type_v };
+    h1 = fnv1a_mix(h1, kv_types, sizeof(kv_types));
+    h2 = fnv1a_mix(h2, kv_types, sizeof(kv_types));
     const uint8_t has_tts = tts != nullptr ? 1 : 0;
     h1 = fnv1a_mix(h1, &has_tts, 1);
     h2 = fnv1a_mix(h2, &has_tts, 1);
@@ -1035,7 +1040,8 @@ bool vc_session::run_system(const std::string & prompt) {
             LOG_ERR("cannot read embedding row for system token %d\n", toks[i]);
             return false;
         }
-        if (!step(srow.data(), /*conditioning =*/ true, -1, /*feed_tts =*/ true)) {
+        // System conditioning emits only pad tokens; keep TTS at its clean warmup state.
+        if (!step(srow.data(), /*conditioning =*/ true, -1, /*feed_tts =*/ false)) {
             return false;
         }
         if ((i % 4) == 0) {
@@ -2051,6 +2057,7 @@ int main(int argc, char ** argv) {
     bool  user_set_fit    = false;
     float extra_seconds   = 50.0f;   // cap on decoding past the audio
     float session_seconds = 180.0f;  // cap on the whole timeline; sizes the tts cache
+    float tts_seconds     = 0.0f;    // optional explicit tts kv cache budget in seconds
     {
         std::vector<char *> args;
         for (int i = 0; i < argc; ++i) {
@@ -2074,6 +2081,8 @@ int main(int argc, char ** argv) {
                 extra_seconds = strtof(argv[++i], nullptr);
             } else if (strcmp(argv[i], "--session-seconds") == 0 && i + 1 < argc) {
                 session_seconds = strtof(argv[++i], nullptr);
+            } else if (strcmp(argv[i], "--tts-seconds") == 0 && i + 1 < argc) {
+                tts_seconds = strtof(argv[++i], nullptr);
             } else if (strcmp(argv[i], "--say") == 0 && i + 1 < argc) {
                 say_text = argv[++i];
             } else if (strcmp(argv[i], "--say-pace") == 0 && i + 1 < argc) {
@@ -2139,6 +2148,9 @@ int main(int argc, char ** argv) {
     sess.system_cache_dir = sys_cache;
     sess.n_extra_max      = std::max(1, (int) (extra_seconds * 12.5f));
     sess.n_frames_max     = n_frames_cap;
+    if (tts_seconds > 0.0f) {
+        sess.tts_frames_cap = std::max(sess.n_drain_max, (int) (tts_seconds * 12.5f));
+    }
 
     if (!sess.init(params, tts_path, tts_device)) {
         return 1;

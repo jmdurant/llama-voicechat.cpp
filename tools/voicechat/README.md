@@ -439,14 +439,43 @@ non-fatal `warning` (`"code":"cancel_idle"`).
 restores the conversation's speech KV cache and state afterward. It rejects text
 and pacing that cannot fit in the speech cache capacity.
 
-`--session-seconds` (default 180) caps the timeline; it sizes the tts kv cache
-(~252 KiB per frame) and automatically sizes the LLM context (`n_ctx`) and
-single-frame batch (`n_batch`/`n_ubatch` = 16) unless overridden with `-c`/`-b`.
+`--session-seconds` (default 180) caps the timeline and automatically sizes the
+LLM context (`n_ctx`) and single-frame batch (`n_batch`/`n_ubatch` = 16) unless
+overridden with `-c`/`-b`.
+
+`--tts-seconds` (optional) caps the TTS KV cache (~252 KiB per frame)
+independently of `--session-seconds`. System-prompt conditioning emits only pad
+tokens and does not step the TTS (`feed_tts = false`), so the full TTS budget is
+available for live call turns instead of being consumed by silent prefix frames.
+Skipping the silent prefix also cuts cold system-prompt decode time and speeds
+up per-frame TTS attention.
 
 `--system-cache <dir>` (or `VC_SYSTEM_CACHE`) persists the post-system-prompt
-LLM and TTS prefix checkpoint to disk, keyed by model/TTS file metadata, seed,
-and exact system prompt text. Subsequent restarts load the cached prefix in
-under a second instead of re-decoding the system prompt at 12.5 Hz.
+LLM and TTS prefix checkpoint to disk (`vc-syscache-v2`), keyed by model/TTS
+file metadata, KV cache types (`-ctk`/`-ctv`), seed, and exact system prompt
+text. Subsequent restarts load the cached prefix in under a second instead of
+re-decoding the system prompt at 12.5 Hz.
+
+### Fitting all three models on an 8 GiB GPU
+
+All 56 LLM layers, all 24 perception layers, and all 28 TTS blocks fit together
+in ~7.59 GiB VRAM on an 8 GiB card (verified on RTX 3060 Ti) without spilling
+LLM layers to CPU:
+
+```bash
+llama-voicechat -m nemotron_voicechat_11b-stt-llm-Q4_0.gguf \
+  --mmproj mmproj-voicechat-perception-Q4_0.gguf \
+  --tts voicechat-tts-Q4_0.gguf \
+  --serve --device CUDA0 --tts-device CUDA0 -ngl 99 \
+  --session-seconds 240 --tts-seconds 120 --extra-decoding-seconds 30 \
+  -ctk q8_0 -ctv q8_0 --system-cache /path/to/cache
+```
+
+Key levers:
+- Auto-sized `n_ctx` (`3072` for 240 s) and `n_batch`/`n_ubatch` = 16 save ~3.1 GiB over the 131k default.
+- `--tts-seconds 120` with `feed_tts = false` during system conditioning cuts the TTS KV cache to ~379 MiB (1541 frames) while keeping 2 full minutes of spoken audio.
+- `-ctk q8_0 -ctv q8_0` halves the LLM KV cache (~150 MiB saved).
+- Keep `--mmproj` on GPU (do not pass `--no-mmproj-offload`): the causal FastConformer graph relies on GPU execution for accurate audio perception.
 
 ### Where a turn ends
 
