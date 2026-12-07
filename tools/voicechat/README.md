@@ -398,7 +398,7 @@ mode; every log line stays on stderr):
 {"cmd":"turn","audio":"in.wav","out":"out.wav","stream_frames":16,"initial_stream_frames":24}
 {"cmd":"cancel_turn","turn":1}
 {"cmd":"say","text":"Hello","out":"hello.wav"}
-{"cmd":"tool_response","call_id":1,"text":"{...}","is_error":false}
+{"cmd":"tool_response","call_id":1,"text":"{...}","is_error":false,"stop_tools":true}
 {"cmd":"tool_skip","call_id":1}
 {"cmd":"reset_system"} {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
 ```

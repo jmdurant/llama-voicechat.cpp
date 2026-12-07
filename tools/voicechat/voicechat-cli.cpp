@@ -354,6 +354,7 @@ struct vc_tool_reply {
     std::string text;
     // -1 = infer from text, 0 = explicit ok, 1 = explicit error
     int is_error = -1;
+    bool stop_tools = false;
 };
 
 struct vc_session {
@@ -574,12 +575,10 @@ bool vc_session::init(common_params & params, const std::string & tts_gguf, cons
 }
 
 bool vc_session::init_tts() {
-    // The speech channel is longer than the llm's: every turn drains trailing
-    // speech after the text has stopped, and those frames sit on top of the
-    // frame budget. With the release paced to the voice a long answer spends
-    // most of its speech in the drain, so give the cache a full second
-    // timeline's worth of headroom; tts_cap is what stops it going over.
-    tts_cap = 2 * n_frames_max + n_drain_max;
+    // The speech channel runs on non-frozen frames plus per-turn drain tails.
+    // Two drain windows past n_frames_max leave ample headroom without doubling
+    // the full timeline's KV cache on smaller GPUs.
+    tts_cap = n_frames_max + 2 * n_drain_max;
     tts = voicechat_tts_init(tts_path.c_str(), tts_device.c_str(), tts_threads, tts_cap, tts_seed);
     return tts != nullptr;
 }
@@ -1198,6 +1197,7 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
     int                      n_tool_errors = 0;
     int                      n_tool_rounds = 0;
     bool                     tool_circuit_open = false;
+    bool                     tools_stopped = false;
 
     while (!was_cancelled) {
         if (cancelled()) {
@@ -1225,7 +1225,7 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         llama_token force = -1;
         if (inject_i < inject.size()) {
             force = inject[inject_i++];
-        } else if (!want_eotr && (n_tool_rounds >= n_tool_rounds_max || n_tool_errors >= n_tool_errors_max)) {
+        } else if (!want_eotr && (tools_stopped || n_tool_rounds >= n_tool_rounds_max || n_tool_errors >= n_tool_errors_max)) {
             if (n_tool_errors >= n_tool_errors_max && !tool_circuit_open) {
                 tool_circuit_open = true;
                 LOG_WRN("frame %d: tool circuit opened after %d consecutive errors; speaking without more tools\n",
@@ -1332,6 +1332,9 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
                         n_tool_errors = 0;
                         ++n_tool_rounds;
                     }
+                    if (reply.stop_tools) {
+                        tools_stopped = true;
+                    }
                     if (answer.compare(0, 15, "<TOOL_RESPONSE>") != 0) {
                         answer = "<TOOL_RESPONSE>[" + answer + "]</TOOL_RESPONSE>";
                     }
@@ -1353,7 +1356,7 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
                 const std::string piece = common_token_to_piece(lctx, f);
                 call_buf += piece;
                 ev.func_delta(piece);
-            } else if (f != tok_pad) {
+            } else if (f != tok_pad && force < 0) {
                 LOG_INF("frame %d: stray function token %d '%s'\n",
                         t, f, common_token_to_piece(lctx, f).c_str());
             }
@@ -1698,6 +1701,14 @@ static vc_tool_reply vc_wait_tool_reply(vc_events & ev, vc_command_queue & comma
                     continue;
                 }
                 reply.is_error = err->get<bool>() ? 1 : 0;
+            }
+            const auto stop = cmd.find("stop_tools");
+            if (stop != cmd.end()) {
+                if (!stop->is_boolean()) {
+                    ev.error("tool_response stop_tools must be boolean");
+                    continue;
+                }
+                reply.stop_tools = stop->get<bool>();
             }
             return reply;
         }
