@@ -33,6 +33,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1405,6 +1406,141 @@ bool voicechat_tts_end_isolated(voicechat_tts * tts, voicechat_tts_isolated & st
     tts->prev_code  = state.saved.prev_code;
     tts->rng        = state.saved.rng;
     state.kv_backup.clear();
+    return true;
+}
+
+static const uint32_t VC_TTS_PREFIX_MAGIC = 0x56435431u; // "VCT1"
+
+bool voicechat_tts_save_prefix(const voicechat_tts * tts, FILE * f) {
+    if (!tts || !f || tts->pos < tts->n_prompt || tts->prev_code.size() != (size_t) tts->n_quant) {
+        return false;
+    }
+    const int32_t hdr[7] = {
+        (int32_t) VC_TTS_PREFIX_MAGIC,
+        tts->n_layer,
+        tts->n_embd,
+        tts->n_quant,
+        tts->n_prompt,
+        tts->pos,
+        (int32_t) tts->frames.size(),
+    };
+    if (fwrite(hdr, sizeof(int32_t), 7, f) != 7) {
+        return false;
+    }
+    if (fwrite(tts->prev_code.data(), sizeof(int32_t), tts->n_quant, f) != (size_t) tts->n_quant) {
+        return false;
+    }
+    std::ostringstream oss;
+    oss << tts->rng;
+    const std::string rng_str = oss.str();
+    const uint32_t rng_len = (uint32_t) rng_str.size();
+    if (fwrite(&rng_len, sizeof(uint32_t), 1, f) != 1 ||
+        fwrite(rng_str.data(), 1, rng_len, f) != rng_len) {
+        return false;
+    }
+    for (const auto & fr : tts->frames) {
+        if (fr.size() != (size_t) tts->n_quant ||
+            fwrite(fr.data(), sizeof(int32_t), tts->n_quant, f) != (size_t) tts->n_quant) {
+            return false;
+        }
+    }
+    if (tts->frame_toks.size() != tts->frames.size() ||
+        fwrite(tts->frame_toks.data(), sizeof(int32_t), tts->frame_toks.size(), f) != tts->frame_toks.size()) {
+        return false;
+    }
+    const int kv_frames = tts->pos - tts->n_prompt;
+    if (kv_frames > 0) {
+        const size_t row_bytes = tts->cache_k[0]->nb[1];
+        const size_t slice_bytes = (size_t) kv_frames * row_bytes;
+        std::vector<uint8_t> buf(slice_bytes);
+        for (int il = 0; il < tts->n_layer; ++il) {
+            for (int b = 0; b < 2; ++b) {
+                const size_t off = (size_t) (b * tts->n_ctx + tts->n_prompt) * row_bytes;
+                ggml_backend_tensor_get(tts->cache_k[il], buf.data(), off, slice_bytes);
+                if (fwrite(buf.data(), 1, slice_bytes, f) != slice_bytes) {
+                    return false;
+                }
+                ggml_backend_tensor_get(tts->cache_v[il], buf.data(), off, slice_bytes);
+                if (fwrite(buf.data(), 1, slice_bytes, f) != slice_bytes) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool voicechat_tts_load_prefix(voicechat_tts * tts, FILE * f) {
+    if (!tts || !f) {
+        return false;
+    }
+    int32_t hdr[7] = {};
+    if (fread(hdr, sizeof(int32_t), 7, f) != 7) {
+        return false;
+    }
+    const uint32_t magic   = (uint32_t) hdr[0];
+    const int      n_layer = hdr[1];
+    const int      n_embd  = hdr[2];
+    const int      n_quant = hdr[3];
+    const int      n_prom  = hdr[4];
+    const int      pos     = hdr[5];
+    const int      n_fr    = hdr[6];
+    if (magic != VC_TTS_PREFIX_MAGIC || n_layer != tts->n_layer || n_embd != tts->n_embd ||
+        n_quant != tts->n_quant || n_prom != tts->n_prompt ||
+        pos < tts->n_prompt || pos > tts->n_ctx || n_fr < 1 || n_fr > tts->n_ctx) {
+        return false;
+    }
+    std::vector<int32_t> prev_code(n_quant);
+    if (fread(prev_code.data(), sizeof(int32_t), n_quant, f) != (size_t) n_quant) {
+        return false;
+    }
+    uint32_t rng_len = 0;
+    if (fread(&rng_len, sizeof(uint32_t), 1, f) != 1 || rng_len == 0 || rng_len > 65536) {
+        return false;
+    }
+    std::string rng_str(rng_len, '\0');
+    if (fread(rng_str.data(), 1, rng_len, f) != rng_len) {
+        return false;
+    }
+    std::mt19937 rng;
+    std::istringstream iss(rng_str);
+    if (!(iss >> rng)) {
+        return false;
+    }
+    std::vector<std::vector<int32_t>> frames(n_fr, std::vector<int32_t>(n_quant));
+    for (int i = 0; i < n_fr; ++i) {
+        if (fread(frames[i].data(), sizeof(int32_t), n_quant, f) != (size_t) n_quant) {
+            return false;
+        }
+    }
+    std::vector<int32_t> frame_toks(n_fr);
+    if (fread(frame_toks.data(), sizeof(int32_t), n_fr, f) != (size_t) n_fr) {
+        return false;
+    }
+    const int kv_frames = pos - tts->n_prompt;
+    if (kv_frames > 0) {
+        const size_t row_bytes = tts->cache_k[0]->nb[1];
+        const size_t slice_bytes = (size_t) kv_frames * row_bytes;
+        std::vector<uint8_t> buf(slice_bytes);
+        for (int il = 0; il < tts->n_layer; ++il) {
+            for (int b = 0; b < 2; ++b) {
+                const size_t off = (size_t) (b * tts->n_ctx + tts->n_prompt) * row_bytes;
+                if (fread(buf.data(), 1, slice_bytes, f) != slice_bytes) {
+                    return false;
+                }
+                ggml_backend_tensor_set(tts->cache_k[il], buf.data(), off, slice_bytes);
+                if (fread(buf.data(), 1, slice_bytes, f) != slice_bytes) {
+                    return false;
+                }
+                ggml_backend_tensor_set(tts->cache_v[il], buf.data(), off, slice_bytes);
+            }
+        }
+    }
+    tts->pos        = pos;
+    tts->prev_code  = std::move(prev_code);
+    tts->rng        = rng;
+    tts->frames     = std::move(frames);
+    tts->frame_toks = std::move(frame_toks);
     return true;
 }
 

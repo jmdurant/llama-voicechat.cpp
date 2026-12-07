@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <random>
 #include <vector>
 
@@ -59,6 +60,10 @@ bool voicechat_tts_restore_state(voicechat_tts * tts, const voicechat_tts_state 
 int  voicechat_tts_isolated_capacity(const voicechat_tts * tts);
 bool voicechat_tts_begin_isolated(voicechat_tts * tts, int max_frames, voicechat_tts_isolated & state);
 bool voicechat_tts_end_isolated(voicechat_tts * tts, voicechat_tts_isolated & state);
+
+// Serialize/deserialize the post-warmup TTS timeline prefix [n_prompt, pos) to disk.
+bool voicechat_tts_save_prefix(const voicechat_tts * tts, FILE * f);
+bool voicechat_tts_load_prefix(voicechat_tts * tts, FILE * f);
 
 // decode frames [first, first+count) and write a 16-bit PCM wav; count < 0
 // means "to the end". `first` drops frames off the front: the system prompt

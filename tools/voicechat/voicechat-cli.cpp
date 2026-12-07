@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -376,8 +377,11 @@ struct vc_session {
     llama_token tok_eos = 0;
 
     // how the tts is (re)built on reset
+    std::string model_path;
+    std::string fhead_path;
     std::string tts_path;
     std::string tts_device;                  // ggml backend name, empty = auto
+    std::string system_cache_dir;            // optional disk cache for system prompt state
     int         tts_threads   = 4;
     uint32_t    tts_seed      = 42;
 
@@ -463,6 +467,9 @@ struct vc_session {
     bool restore_checkpoint(const vc_checkpoint & cp);
     bool checkpoint_system();
     bool reset_system();
+    std::string system_cache_path(const std::string & prompt) const;
+    bool load_system_cache(const std::string & path);
+    bool save_system_cache(const std::string & path) const;
 
     void tts_feed(llama_token tok, vc_tts_pacing & pacing);
     bool step(const float * a, bool conditioning, llama_token force_func, bool feed_tts);
@@ -497,6 +504,7 @@ bool vc_session::init(common_params & params, const std::string & tts_gguf, cons
         return false;
     }
 
+    model_path = params.model.path;
     if (!embd.open(params.model.path, "token_embd.weight")) {
         return false;
     }
@@ -517,6 +525,7 @@ bool vc_session::init(common_params & params, const std::string & tts_gguf, cons
 
         has_fhead = fhead.open(fh_path, n_embd, params.cpuparams.n_threads);
         if (has_fhead) {
+            fhead_path = fh_path;
             LOG_INF("function head: %s (fusion weights text %.1f audio %.1f function %.1f)\n",
                     fh_path.c_str(), fhead.w_text, fhead.w_audio, fhead.w_func);
             // the head runs on the hidden state, so ask for embeddings too
@@ -838,6 +847,161 @@ bool vc_session::step(const float * a, bool conditioning, llama_token force_func
     return true;
 }
 
+static uint64_t fnv1a_mix(uint64_t h, const void * data, size_t n) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void hash_str(uint64_t & h1, uint64_t & h2, const std::string & s) {
+    const uint64_t len = (uint64_t) s.size();
+    h1 = fnv1a_mix(h1, &len, sizeof(len));
+    h2 = fnv1a_mix(h2, &len, sizeof(len));
+    h1 = fnv1a_mix(h1, s.data(), s.size());
+    h2 = fnv1a_mix(h2, s.data(), s.size());
+}
+
+static void hash_file_meta(uint64_t & h1, uint64_t & h2, const std::string & path) {
+    std::error_code ec;
+    const std::filesystem::path p(path);
+    hash_str(h1, h2, p.filename().string());
+    const uint64_t sz = std::filesystem::file_size(p, ec);
+    const auto ft = std::filesystem::last_write_time(p, ec);
+    const int64_t mt = ec ? 0 : (int64_t) ft.time_since_epoch().count();
+    h1 = fnv1a_mix(h1, &sz, sizeof(sz));
+    h2 = fnv1a_mix(h2, &sz, sizeof(sz));
+    h1 = fnv1a_mix(h1, &mt, sizeof(mt));
+    h2 = fnv1a_mix(h2, &mt, sizeof(mt));
+}
+
+static const uint32_t VC_SYS_CACHE_MAGIC = 0x56435331u; // "VCS1"
+
+std::string vc_session::system_cache_path(const std::string & prompt) const {
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 0x9e3779b97f4a7c15ull;
+    hash_str(h1, h2, "vc-syscache-v1");
+    hash_file_meta(h1, h2, model_path);
+    if (has_fhead) {
+        hash_file_meta(h1, h2, fhead_path);
+    }
+    const uint8_t has_tts = tts != nullptr ? 1 : 0;
+    h1 = fnv1a_mix(h1, &has_tts, 1);
+    h2 = fnv1a_mix(h2, &has_tts, 1);
+    if (tts) {
+        hash_file_meta(h1, h2, tts_path);
+        h1 = fnv1a_mix(h1, &tts_seed, sizeof(tts_seed));
+        h2 = fnv1a_mix(h2, &tts_seed, sizeof(tts_seed));
+    }
+    hash_str(h1, h2, prompt);
+    char name[64];
+    snprintf(name, sizeof(name), "sys-%016" PRIx64 "%016" PRIx64 ".vccache", h1, h2);
+    return (std::filesystem::path(system_cache_dir) / name).string();
+}
+
+bool vc_session::save_system_cache(const std::string & path) const {
+    if (sys_cp.t < 0 || sys_cp.llm_state.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    const std::string tmp = path + ".tmp";
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (!f) {
+        LOG_WRN("system cache: cannot write %s\n", tmp.c_str());
+        return false;
+    }
+    const int32_t hdr[5] = {
+        (int32_t) VC_SYS_CACHE_MAGIC,
+        sys_cp.t,
+        sys_cp.prev,
+        sys_cp.fprev,
+        tts != nullptr ? 1 : 0,
+    };
+    const uint64_t llm_sz = (uint64_t) sys_cp.llm_state.size();
+    bool ok = fwrite(hdr, sizeof(int32_t), 5, f) == 5 &&
+              fwrite(&llm_sz, sizeof(uint64_t), 1, f) == 1 &&
+              fwrite(sys_cp.llm_state.data(), 1, sys_cp.llm_state.size(), f) == sys_cp.llm_state.size();
+    if (ok && tts) {
+        ok = voicechat_tts_save_prefix(tts, f);
+    }
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        LOG_WRN("system cache: failed writing %s\n", path.c_str());
+        return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        LOG_WRN("system cache: failed renaming %s\n", path.c_str());
+        return false;
+    }
+    LOG_INF("system cache: saved %s\n", path.c_str());
+    return true;
+}
+
+bool vc_session::load_system_cache(const std::string & path) {
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) {
+        return false;
+    }
+    const int64_t t0 = ggml_time_ms();
+    int32_t hdr[5] = {};
+    uint64_t llm_sz = 0;
+    bool ok = fread(hdr, sizeof(int32_t), 5, f) == 5 &&
+              fread(&llm_sz, sizeof(uint64_t), 1, f) == 1 &&
+              (uint32_t) hdr[0] == VC_SYS_CACHE_MAGIC &&
+              hdr[1] >= 0 && hdr[1] <= n_frames_max &&
+              hdr[4] == (tts != nullptr ? 1 : 0) &&
+              llm_sz > 0 && llm_sz <= (1ull << 32);
+    std::vector<uint8_t> llm_state;
+    if (ok) {
+        llm_state.resize((size_t) llm_sz);
+        ok = fread(llm_state.data(), 1, llm_state.size(), f) == llm_state.size();
+    }
+    if (ok && tts) {
+        ok = voicechat_tts_load_prefix(tts, f);
+    }
+    fclose(f);
+    if (!ok) {
+        LOG_WRN("system cache: ignoring invalid cache %s\n", path.c_str());
+        return false;
+    }
+    llama_memory_clear(llama_get_memory(lctx), true);
+    if (llama_state_seq_set_data(lctx, llm_state.data(), llm_state.size(), 0) != llm_state.size()) {
+        LOG_WRN("system cache: failed restoring llm state from %s\n", path.c_str());
+        llama_memory_clear(llama_get_memory(lctx), true);
+        if (tts) {
+            voicechat_tts_free(tts);
+            tts = nullptr;
+            init_tts();
+        }
+        return false;
+    }
+    common_sampler_reset(smpl);
+    t          = hdr[1];
+    prev       = hdr[2];
+    fprev      = hdr[3];
+    last_text  = tok_pad;
+    last_func  = tok_pad;
+    tts_pacing = {};
+    sys_done   = true;
+    sys_cp.t          = t;
+    sys_cp.prev       = prev;
+    sys_cp.fprev      = fprev;
+    sys_cp.llm_state  = std::move(llm_state);
+    sys_cp.tts_pacing = {};
+    if (tts) {
+        sys_cp.tts_state = voicechat_tts_get_state(tts);
+    }
+    LOG_INF("system cache: loaded %s (%d frames, %.1f MiB llm) in %" PRId64 " ms\n",
+            path.c_str(), t, sys_cp.llm_state.size() / 1048576.0, ggml_time_ms() - t0);
+    return true;
+}
+
 // The system prompt does not go in front of the conversation as text - this
 // model has no text input channel to put it on. It rides the perception channel
 // instead: bos + prompt + eos, one token embedding per frame, ahead of the audio
@@ -847,6 +1011,13 @@ bool vc_session::run_system(const std::string & prompt) {
     if (prompt.empty()) {
         sys_done = true;
         return checkpoint_system();
+    }
+    std::string cache_path;
+    if (!system_cache_dir.empty()) {
+        cache_path = system_cache_path(prompt);
+        if (load_system_cache(cache_path)) {
+            return true;
+        }
     }
     std::vector<llama_token> toks;
     toks.push_back(tok_bos);
@@ -874,7 +1045,13 @@ bool vc_session::run_system(const std::string & prompt) {
     }
     LOG_INF("system prompt: %" PRId64 " ms\n", ggml_time_ms() - t0);
     sys_done = true;
-    return checkpoint_system();
+    if (!checkpoint_system()) {
+        return false;
+    }
+    if (!cache_path.empty()) {
+        save_system_cache(cache_path);
+    }
+    return true;
 }
 
 // One turn: the user's audio, then decoding past it until the model falls quiet,
@@ -1852,6 +2029,7 @@ int main(int argc, char ** argv) {
     std::string tts_device;
     std::string tts_out = "voicechat-out.wav";
     std::string sys_prompt;
+    std::string sys_cache = getenv("VC_SYSTEM_CACHE") ? getenv("VC_SYSTEM_CACHE") : "";
     std::string tool_response;
     std::string say_text;
     int   say_pace        = 1;
@@ -1874,6 +2052,8 @@ int main(int argc, char ** argv) {
                 if (!read_file(argv[++i], sys_prompt)) {
                     return 1;
                 }
+            } else if (strcmp(argv[i], "--system-cache") == 0 && i + 1 < argc) {
+                sys_cache = argv[++i];
             } else if (strcmp(argv[i], "--tool-response") == 0 && i + 1 < argc) {
                 tool_response = argv[++i];
             } else if (strcmp(argv[i], "--extra-decoding-seconds") == 0 && i + 1 < argc) {
@@ -1920,9 +2100,10 @@ int main(int argc, char ** argv) {
     }
 
     vc_session sess;
-    sess.ev.as_json    = serve;
-    sess.n_extra_max   = std::max(1, (int) (extra_seconds * 12.5f));
-    sess.n_frames_max  = std::max(64, (int) (session_seconds * 12.5f));
+    sess.ev.as_json       = serve;
+    sess.system_cache_dir = sys_cache;
+    sess.n_extra_max      = std::max(1, (int) (extra_seconds * 12.5f));
+    sess.n_frames_max     = std::max(64, (int) (session_seconds * 12.5f));
 
     if (!sess.init(params, tts_path, tts_device)) {
         return 1;

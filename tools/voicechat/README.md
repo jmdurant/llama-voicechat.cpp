@@ -440,7 +440,12 @@ restores the conversation's speech KV cache and state afterward. It rejects text
 and pacing that cannot fit in the speech cache capacity.
 
 `--session-seconds` (default 180) caps the timeline; it sizes the tts kv cache
-(~126 KiB per frame) and has to fit in the llm context.
+(~252 KiB per frame) and has to fit in the llm context.
+
+`--system-cache <dir>` (or `VC_SYSTEM_CACHE`) persists the post-system-prompt
+LLM and TTS prefix checkpoint to disk, keyed by model/TTS file metadata, seed,
+and exact system prompt text. Subsequent restarts load the cached prefix in
+under a second instead of re-decoding the system prompt at 12.5 Hz.
 
 ### Where a turn ends
 
