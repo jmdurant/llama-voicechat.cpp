@@ -1591,7 +1591,8 @@ static bool json_opt_nonneg_int(const json & obj, const char * key, int & out) {
     return true;
 }
 
-static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out);
+static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out,
+                   int stream_frames = 0, int initial_stream_frames = 0, int say_id = 0);
 
 struct vc_command_queue {
     std::mutex              mutex;
@@ -1823,11 +1824,26 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
                     }
                     pace_val = (int) pace->get<uint64_t>();
                 }
-                if (!vc_say(sess, text, pace_val, out)) {
-                    sess.ev.error("say failed");
+                int stream_frames = 0, initial_stream_frames = 0, say_id = 0;
+                if (!json_opt_nonneg_int(cmd, "stream_frames", stream_frames) ||
+                    !json_opt_nonneg_int(cmd, "initial_stream_frames", initial_stream_frames) ||
+                    !json_opt_nonneg_int(cmd, "id", say_id)) {
+                    sess.ev.error("invalid say stream parameters");
                     continue;
                 }
-                sess.ev.emit(json{{"kind", "audio"}, {"path", out}, {"source", "say"}});
+                if (!vc_say(sess, text, pace_val, out, stream_frames, initial_stream_frames, say_id)) {
+                    sess.ev.error("say failed");
+                    if (say_id > 0 || stream_frames > 0) {
+                        sess.ev.emit(json{{"kind", "say_end"}, {"say_id", say_id}, {"ok", false}});
+                    }
+                    continue;
+                }
+                if (stream_frames <= 0) {
+                    sess.ev.emit(json{{"kind", "audio"}, {"path", out}, {"source", "say"}, {"say_id", say_id}});
+                }
+                if (say_id > 0 || stream_frames > 0) {
+                    sess.ev.emit(json{{"kind", "say_end"}, {"say_id", say_id}, {"ok", true}});
+                }
                 continue;
             }
             if (c == "turn") {
@@ -1966,7 +1982,8 @@ static void show_usage(int /*argc*/, char ** argv) {
 // this model only understands English, and a wav of an English question is
 // otherwise something you have to go and record. `pace` defaults to 1: the tts
 // wants its text dense, one token per frame, see tts_feed().
-static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out) {
+static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out,
+                   int stream_frames, int initial_stream_frames, int say_id) {
     if (!sess.tts) {
         LOG_ERR("--say needs --tts\n");
         return false;
@@ -1996,14 +2013,49 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
         return false;
     }
 
+    int streamed_until = 1;
+    int stream_sequence = 0;
+    auto stream_audio = [&](bool final) {
+        if (stream_frames <= 0) {
+            return true;
+        }
+        const int n_have = voicechat_tts_n_frames(sess.tts);
+        const int n_ready = n_have - streamed_until;
+        const int n_required = stream_sequence == 0 ? std::max(stream_frames, initial_stream_frames) : stream_frames;
+        // hold 1 lookahead frame on non-final chunks so ISTFT has right overlap
+        const int n_emit = final ? n_ready : n_ready - 1;
+        if (n_emit <= 0 || (!final && n_emit < n_required)) {
+            return true;
+        }
+        const std::string part = out + ".part-" + std::to_string(++stream_sequence) + ".wav";
+        const int64_t t_wav = ggml_time_ms();
+        if (!voicechat_tts_write_wav(sess.tts, part.c_str(), streamed_until, n_emit)) {
+            sess.ev.error("could not write " + part);
+            return false;
+        }
+        sess.ev.emit(json{{"kind", "audio"}, {"source", "say"}, {"say_id", say_id}, {"path", part},
+                          {"partial", true}, {"sequence", stream_sequence}, {"final", final},
+                          {"frames", n_emit}, {"seconds", n_emit / 12.5},
+                          {"ms", (int64_t) (ggml_time_ms() - t_wav)}});
+        streamed_until += n_emit;
+        return true;
+    };
+
     vc_tts_pacing pacing;
     int stepped = 0;
+    bool stream_ok = true;
     for (llama_token tok : toks) {
         sess.tts_feed(tok, pacing);
         ++stepped;
+        if (stream_ok && !stream_audio(false)) {
+            stream_ok = false;
+        }
         for (int i = 1; i < pace; ++i) {
             sess.tts_feed(sess.tok_pad, pacing);
             ++stepped;
+            if (stream_ok && !stream_audio(false)) {
+                stream_ok = false;
+            }
         }
     }
     int n_silent = 0;
@@ -2012,6 +2064,9 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     for (int i = 0; i < drain_cap; ++i) {
         sess.tts_feed(sess.tok_pad, pacing);
         ++stepped;
+        if (stream_ok && !stream_audio(false)) {
+            stream_ok = false;
+        }
         n_silent = voicechat_tts_silence_cos(sess.tts) >= sess.silence_cos ? n_silent + 1 : 0;
         if (pacing.queue.empty() && i >= sess.n_drain_min && n_silent >= sess.n_drain_quiet) {
             break;
@@ -2022,7 +2077,9 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     if (!complete) {
         LOG_ERR("say: out of speech frames before the clip finished\n");
     }
-    const bool written = complete && voicechat_tts_write_wav(sess.tts, out.c_str(), 1, -1);
+    const bool written = stream_frames > 0
+        ? (complete && stream_ok && stream_audio(true) && stream_sequence > 0)
+        : (complete && voicechat_tts_write_wav(sess.tts, out.c_str(), 1, -1));
     return voicechat_tts_end_isolated(sess.tts, iso) && written;
 }
 
