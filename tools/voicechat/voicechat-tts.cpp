@@ -1020,6 +1020,20 @@ bool voicechat_tts::generate_codes(const float * h_cond, const float * h_uncond,
         sched.get(xg,       xg_h.data());
         sched.end();
 
+        // a NaN would break the sort below; treat a broken head as a failed frame
+        bool any = false;
+        for (float & l : logits) {
+            if (std::isfinite(l)) {
+                any = true;
+            } else {
+                l = -INFINITY;
+            }
+        }
+        if (!any || !std::isfinite(logs_raw)) {
+            LOG_ERR("voicechat-tts: non-finite sampler output at frame %d\n", (int) frames.size());
+            return false;
+        }
+
         const float logs = std::max(logs_raw, min_log_std);
 
         // nucleus filter over the mixture, then gumbel-max
@@ -1722,12 +1736,18 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
     const uint32_t sr = tts->sample_rate, data_sz = (uint32_t) out_len * 2, byte_rate = sr * 2;
     const uint32_t riff_sz = 36 + data_sz, fmt_sz = 16;
     const uint16_t align = 2, bits = 16, fmt = 1, ch = 1;
-    fwrite("RIFF", 1, 4, f); fwrite(&riff_sz, 4, 1, f); fwrite("WAVE", 1, 4, f);
-    fwrite("fmt ", 1, 4, f); fwrite(&fmt_sz, 4, 1, f); fwrite(&fmt, 2, 1, f); fwrite(&ch, 2, 1, f);
-    fwrite(&sr, 4, 1, f); fwrite(&byte_rate, 4, 1, f); fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f);
-    fwrite("data", 1, 4, f); fwrite(&data_sz, 4, 1, f);
-    fwrite(pcm.data(), 2, out_len, f);
-    fclose(f);
+    bool ok = true;
+    ok = ok && fwrite("RIFF", 1, 4, f) == 4 && fwrite(&riff_sz, 4, 1, f) == 1 && fwrite("WAVE", 1, 4, f) == 4;
+    ok = ok && fwrite("fmt ", 1, 4, f) == 4 && fwrite(&fmt_sz, 4, 1, f) == 1 && fwrite(&fmt, 2, 1, f) == 1 && fwrite(&ch, 2, 1, f) == 1;
+    ok = ok && fwrite(&sr, 4, 1, f) == 1 && fwrite(&byte_rate, 4, 1, f) == 1 && fwrite(&align, 2, 1, f) == 1 && fwrite(&bits, 2, 1, f) == 1;
+    ok = ok && fwrite("data", 1, 4, f) == 4 && fwrite(&data_sz, 4, 1, f) == 1;
+    ok = ok && fwrite(pcm.data(), 2, out_len, f) == (size_t) out_len;
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) {
+        LOG_ERR("voicechat-tts: write failed for %s\n", path);
+        remove(path);
+        return false;
+    }
 
     LOG_INF("voicechat-tts: wrote %s, %d frames, %.2f s\n", path, T, (float) out_len / sr);
     return true;
