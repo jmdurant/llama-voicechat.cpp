@@ -602,6 +602,20 @@ wants its text channel dense, and every pad frame inserted between two tokens is
 a frame where the backbone is conditioned on nothing. Raising it past 2 makes
 the words slur rather than slow down.
 
+### Smoke test
+
+`smoke.py` runs the real models through `--serve` and checks what only a full
+run can show: an answer that uses the system prompt, speech that is not silent,
+`cancel_turn` on a queued turn, `cancel_say`, and recall after `reset_system`
+plus `context`. It makes its question audio with `say`, so it needs no
+fixtures, and defaults to the cpu so it can run beside a live engine. About a
+minute on 8 threads.
+
+```bash
+python3 tools/voicechat/smoke.py --models DIR --build build-smoke   # cpu build, then the test
+python3 tools/voicechat/smoke.py --models DIR --bin build/bin/llama-voicechat --device CUDA0
+```
+
 ### One that was hiding in plain sight
 
 `common_params_parser_init` sets `params.sampling.temp = 0.2` for every
@@ -632,4 +646,5 @@ to it.
 | `voicechat-cli.cpp` | `llama-voicechat`, the 12.5 Hz duplex loop + function channel |
 | `voicechat-tts.cpp` | stage 3 runtime: backbone, MoG sampler, RVQ, codec, istft |
 | `debug/` | numpy reference port of stage 3, with known-good target numbers |
+| `smoke.py` | end-to-end `--serve` smoke test on the real models |
 | `../mtmd/models/voicechat.cpp` | the causal FastConformer graph |
