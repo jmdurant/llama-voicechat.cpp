@@ -543,6 +543,7 @@ All of them are no-ops when unset.
 | `VC_MAX_TOOL_ROUNDS=<n>` | completed non-error function-call rounds allowed in one caller turn (default `1`; one round may contain parallel calls) |
 | `VC_MAX_TOOL_ERRORS=<n>` | consecutive error responses before the function channel circuit opens (default `2`) |
 | `VC_SYSTEM_CACHE=<dir>` | persistent cache directory for post-system-prompt LLM + TTS checkpoints |
+| `VC_TTS_SKIP_LISTEN=1` | skip tts steps on silent frames while the user talks, so listening time does not fill the speech cache (experimental) |
 
 ### Tool calls in one pass
 

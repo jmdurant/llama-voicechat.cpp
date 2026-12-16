@@ -442,6 +442,10 @@ struct vc_session {
     // first frame past the audio, the reference's force_bos_positions
     bool force_bos = getenv("VC_FORCE_BOS") != nullptr;
     bool want_bos  = false;
+    // VC_TTS_SKIP_LISTEN=1: do not step the tts on silent frames while the user
+    // talks, so listening time does not use up the speech cache
+    bool skip_listen = getenv("VC_TTS_SKIP_LISTEN") != nullptr;
+    bool listening   = false;
     // A realtime caller must not sit in silence while the model retries bad
     // tool arguments forever. After this many consecutive error responses,
     // ignore further function-channel calls for the rest of the turn so the
@@ -865,7 +869,11 @@ bool vc_session::step(const float * a, bool conditioning, llama_token force_func
 
     // the reference tts loop starts at frame 1; frame 0 is its warmup
     if (tts && feed_tts && t > 0 && voicechat_tts_remaining_frames(tts) > 0) {
-        tts_feed(last_text, tts_pacing);
+        const bool idle = skip_listen && listening && last_text == tok_pad &&
+                          tts_pacing.queue.empty() && voicechat_tts_silence_cos(tts) >= silence_cos;
+        if (!idle) {
+            tts_feed(last_text, tts_pacing);
+        }
     }
 
     prev  = last_text;
@@ -1278,8 +1286,9 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         }
 
         const float * a = in_audio ? aud.data() + (size_t) ai * n_embd : nullptr;
-        hold_bos = in_audio;
-        want_bos = force_bos && in_ext && n_ext == 0;
+        hold_bos  = in_audio;
+        listening = in_audio;
+        want_bos  = force_bos && in_ext && n_ext == 0;
         if (!step(a, /*conditioning =*/ false, force, /*feed_tts =*/ !frozen)) {
             return false;
         }
@@ -1439,6 +1448,7 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         }
     }
 
+    listening = false;
     const int64_t gen_ms = ggml_time_ms() - t_gen;
     if (!ev.as_json) {
         LOG("\n");
