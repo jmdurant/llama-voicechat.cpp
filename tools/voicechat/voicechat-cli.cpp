@@ -49,6 +49,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -936,7 +937,8 @@ bool vc_session::save_system_cache(const std::string & path) const {
     }
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    const std::string tmp = path + ".tmp";
+    // unique per writer: two processes may build the same prompt at once
+    const std::string tmp = path + ".tmp-" + std::to_string(std::random_device{}()) + "-" + std::to_string(ggml_time_us());
     FILE * f = fopen(tmp.c_str(), "wb");
     if (!f) {
         LOG_WRN("system cache: cannot write %s\n", tmp.c_str());
