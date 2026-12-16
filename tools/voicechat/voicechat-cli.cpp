@@ -1054,6 +1054,13 @@ bool vc_session::run_system(const std::string & prompt) {
         toks.push_back(tok);
     }
     toks.push_back(llama_vocab_eos(vocab));
+    if (t + (int) toks.size() >= n_frames_max) {
+        LOG_ERR("system prompt: %d tokens do not fit in the %d frame session\n", (int) toks.size(), n_frames_max);
+        return false;
+    }
+    if (t + (int) toks.size() > n_frames_max / 2) {
+        LOG_WRN("system prompt: %d tokens use more than half of the %d frame session\n", (int) toks.size(), n_frames_max);
+    }
 
     LOG_INF("system prompt: %d tokens (%.2f s of the timeline)\n",
             (int) toks.size(), toks.size() / 12.5);
@@ -1830,8 +1837,10 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
                     continue;
                 }
                 if (!sess.run_system(text)) {
+                    // drop the partial prefix so the client can retry
+                    sess.reset();
                     sess.ev.error("system prompt failed");
-                    return 1;
+                    continue;
                 }
                 sess.ev.emit(json{{"kind", "system"}, {"t", sess.t}});
                 continue;
