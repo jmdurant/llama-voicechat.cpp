@@ -437,6 +437,8 @@ struct vc_session {
     static int n_rep_repeats(int period) { return period <= 8 ? 3 : 2; }
     // a digit-only cluster is a loop only past this many tokens, longer than any phone number
     int n_rep_digits = 12;
+    // longest turn audio accepted, VC_MAX_AUDIO_SECONDS (default 60 s)
+    int n_audio_max = (int) ((getenv("VC_MAX_AUDIO_SECONDS") ? atof(getenv("VC_MAX_AUDIO_SECONDS")) : 60.0) * 12.5);
 
     // running state: this is the conversation
     int         t        = 0;   // next frame position on the timeline
@@ -1206,6 +1208,12 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
         ev.error("no audio chunk came out of mtmd_tokenize");
         return false;
     }
+    // encoder memory grows with the square of the clip length
+    const int n_audio = (int) mtmd_input_chunk_get_n_tokens(audio_chunk);
+    if (n_audio > n_audio_max) {
+        ev.error("turn audio is " + std::to_string(n_audio) + " frames, over the " + std::to_string(n_audio_max) + " frame limit");
+        return false;
+    }
     if (mtmd_encode_chunk(ctx_mtmd.get(), audio_chunk) != 0) {
         ev.error("perception encoder failed");
         return false;
@@ -1694,7 +1702,8 @@ static bool json_opt_nonneg_int(const json & obj, const char * key, int & out) {
 }
 
 static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out,
-                   int stream_frames = 0, int initial_stream_frames = 0, int say_id = 0);
+                   int stream_frames = 0, int initial_stream_frames = 0, int say_id = 0,
+                   const std::function<bool()> & cancelled = nullptr, bool * was_cancelled = nullptr);
 
 struct vc_command_queue {
     std::mutex              mutex;
@@ -1702,7 +1711,11 @@ struct vc_command_queue {
     std::deque<json>        items;
     bool                    done = false;
     int                     active_turn = 0;
+    int                     next_turn   = 1;    // id the worker gives the next turn it pops
+    uint64_t                early_cancel = 0;   // cancel for next_turn that arrived mid-pop
     bool                    cancelled = false;
+    int                     active_say = -1;    // say id being made, -1 when none
+    bool                    say_cancelled = false;
 
     void push(json cmd) {
         {
@@ -1726,7 +1739,49 @@ struct vc_command_queue {
     void set_active_turn(int turn) {
         std::lock_guard<std::mutex> lock(mutex);
         active_turn = turn;
-        cancelled = false;
+        cancelled = turn != 0 && early_cancel == (uint64_t) turn;
+        if (turn != 0) {
+            early_cancel = 0;
+        }
+    }
+
+    void set_next_turn(int turn) {
+        std::lock_guard<std::mutex> lock(mutex);
+        next_turn = turn;
+        if (early_cancel != (uint64_t) turn) {
+            early_cancel = 0;
+        }
+    }
+
+    void set_active_say(int id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        active_say = id;
+        say_cancelled = false;
+    }
+
+    bool is_say_cancelled() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return say_cancelled;
+    }
+
+    // id 0 matches any say
+    bool cancel_say(uint64_t id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active_say >= 0 && (id == 0 || id == (uint64_t) active_say)) {
+            say_cancelled = true;
+            return true;
+        }
+        for (auto & item : items) {
+            const auto it = item.find("cmd");
+            const auto sid = item.find("id");
+            const uint64_t item_id = sid != item.end() && sid->is_number_unsigned() ? sid->get<uint64_t>() : 0;
+            if (it != item.end() && it->is_string() && *it == "say" && !item.contains("__cancel") &&
+                (id == 0 || id == item_id)) {
+                item["__cancel"] = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     bool is_cancelled(int turn) {
@@ -1742,16 +1797,32 @@ struct vc_command_queue {
                 cancelled = true;
                 matched = true;
             } else {
-                // Handle a pipelined cancel_turn that arrived before the worker
-                // popped the queued turn command.
+                // A pipelined cancel_turn for a turn the worker has not popped
+                // yet: work out the id each queued turn will get and mark the match.
+                int id = active_turn != 0 ? active_turn + 1 : next_turn;
                 for (auto & item : items) {
                     const auto it = item.find("cmd");
-                    if (it != item.end() && it->is_string() && *it == "turn" &&
-                        !item.contains("__cancel_req")) {
-                        item["__cancel_req"] = turn;
+                    if (it == item.end() || !it->is_string()) {
+                        continue;
+                    }
+                    if (*it == "reset" || *it == "reset_system") {
+                        id = 1;
+                        continue;
+                    }
+                    if (*it != "turn") {
+                        continue;
+                    }
+                    if (!item.contains("__cancel_req") && (turn == 0 || turn == (uint64_t) id)) {
+                        item["__cancel_req"] = (uint64_t) id;
                         matched = true;
                         break;
                     }
+                    ++id;
+                }
+                // the worker may have popped the turn but not started it yet
+                if (!matched && active_turn == 0 && turn == (uint64_t) next_turn) {
+                    early_cancel = turn;
+                    matched = true;
                 }
             }
         }
@@ -1865,7 +1936,7 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
     };
 
     json cmd;
-    while (!stop_requested && commands.pop(cmd)) {
+    while (!stop_requested && (commands.set_next_turn(sess.n_turns + 1), commands.pop(cmd))) {
         try {
             std::string c;
             if (!json_opt_string(cmd, "cmd", c)) {
@@ -1965,7 +2036,20 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
                     sess.ev.error("invalid say stream parameters");
                     continue;
                 }
-                if (!vc_say(sess, text, pace_val, out, stream_frames, initial_stream_frames, say_id)) {
+                if (cmd.contains("__cancel")) {
+                    sess.ev.emit(json{{"kind", "say_end"}, {"say_id", say_id}, {"ok", false}, {"cancelled", true}});
+                    continue;
+                }
+                bool say_cancelled = false;
+                commands.set_active_say(say_id);
+                const bool said = vc_say(sess, text, pace_val, out, stream_frames, initial_stream_frames, say_id,
+                                         [&]() { return commands.is_say_cancelled(); }, &say_cancelled);
+                commands.set_active_say(-1);
+                if (say_cancelled) {
+                    sess.ev.emit(json{{"kind", "say_end"}, {"say_id", say_id}, {"ok", false}, {"cancelled", true}});
+                    continue;
+                }
+                if (!said) {
                     sess.ev.error("say failed");
                     if (say_id > 0 || stream_frames > 0) {
                         sess.ev.emit(json{{"kind", "say_end"}, {"say_id", say_id}, {"ok", false}});
@@ -2071,8 +2155,19 @@ static int vc_serve(vc_session & sess) {
             continue;
         }
 
+        if (c == "cancel_say") {
+            const auto id = cmd.find("id");
+            const bool cancelled = id == cmd.end() ? commands.cancel_say(0)
+                : id->is_number_unsigned() && *id != 0 && commands.cancel_say(id->get<uint64_t>());
+            if (!cancelled) {
+                commands.push(json{{"cmd", "__cancel_idle"}});
+            }
+            continue;
+        }
+
         if (c == "quit" || c == "exit") {
             commands.cancel();
+            commands.cancel_say(0);
             commands.push(std::move(cmd));
             break;
         }
@@ -2124,7 +2219,8 @@ static void show_usage(int /*argc*/, char ** argv) {
 // otherwise something you have to go and record. `pace` defaults to 1: the tts
 // wants its text dense, one token per frame, see tts_feed().
 static bool vc_say(vc_session & sess, const std::string & text, int pace, const std::string & out,
-                   int stream_frames, int initial_stream_frames, int say_id) {
+                   int stream_frames, int initial_stream_frames, int say_id,
+                   const std::function<bool()> & cancelled, bool * was_cancelled) {
     if (!sess.tts) {
         LOG_ERR("--say needs --tts\n");
         return false;
@@ -2186,7 +2282,12 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     int stepped = 0;
     bool stream_ok = true;
     bool tts_ok = true;
+    bool stop = false;
     for (llama_token tok : toks) {
+        if (cancelled && cancelled()) {
+            stop = true;
+            break;
+        }
         tts_ok = tts_ok && sess.tts_feed(tok, pacing);
         ++stepped;
         if (stream_ok && !stream_audio(false)) {
@@ -2203,7 +2304,11 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     int n_silent = 0;
     const int drain_cap = std::min(max_frames - stepped,
                                    sess.n_drain_max + 4 * (int) pacing.queue.size());
-    for (int i = 0; i < drain_cap && tts_ok; ++i) {
+    for (int i = 0; i < drain_cap && tts_ok && !stop; ++i) {
+        if (cancelled && cancelled()) {
+            stop = true;
+            break;
+        }
         tts_ok = sess.tts_feed(sess.tok_pad, pacing);
         ++stepped;
         if (stream_ok && !stream_audio(false)) {
@@ -2213,6 +2318,13 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
         if (pacing.queue.empty() && i >= sess.n_drain_min && n_silent >= sess.n_drain_quiet) {
             break;
         }
+    }
+    if (stop) {
+        if (was_cancelled) {
+            *was_cancelled = true;
+        }
+        voicechat_tts_end_isolated(sess.tts, iso);
+        return false;
     }
     const bool complete = tts_ok && (stepped < max_frames ||
                           (pacing.queue.empty() && n_silent >= sess.n_drain_quiet));

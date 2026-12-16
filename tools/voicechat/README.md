@@ -397,6 +397,7 @@ mode; every log line stays on stderr):
 {"cmd":"turn","audio":"in.wav","out":"out.wav"}
 {"cmd":"turn","audio":"in.wav","out":"out.wav","stream_frames":16,"initial_stream_frames":24}
 {"cmd":"cancel_turn","turn":1}
+{"cmd":"cancel_say","id":7}
 {"cmd":"say","text":"Hello","out":"hello.wav"}
 {"cmd":"tool_response","call_id":1,"text":"{...}","is_error":false,"stop_tools":true}
 {"cmd":"tool_skip","call_id":1}
@@ -440,6 +441,8 @@ inference or speech-generation steps and rolls the LLM and TTS state back to the
 pre-turn checkpoint. Its `turn_end` event includes `"cancelled":true`; no more
 audio is written. A `cancel_turn` that misses an already-finished turn emits a
 non-fatal `warning` (`"code":"cancel_idle"`).
+
+`cancel_say` stops the `say` with that `id` (any say when `id` is left out), or drops it if it is still queued. Its `say_end` has `"ok":false,"cancelled":true`.
 
 `say` synthesizes a standalone clip against the warmup-only speaker cache and
 restores the conversation's speech KV cache and state afterward. It rejects text
@@ -550,6 +553,7 @@ All of them are no-ops when unset.
 | `VC_MAX_TOOL_ERRORS=<n>` | consecutive error responses before the function channel circuit opens (default `2`) |
 | `VC_SYSTEM_CACHE=<dir>` | persistent cache directory for post-system-prompt LLM + TTS checkpoints |
 | `VC_TTS_SKIP_LISTEN=1` | skip tts steps on silent frames while the user talks, so listening time does not fill the speech cache (experimental) |
+| `VC_MAX_AUDIO_SECONDS` | longest turn audio accepted, default 60; a longer clip fails the turn instead of growing the encoder's memory |
 
 ### Tool calls in one pass
 
