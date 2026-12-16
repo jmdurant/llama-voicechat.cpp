@@ -515,7 +515,7 @@ struct vc_session {
     bool load_system_cache(const std::string & path);
     bool save_system_cache(const std::string & path) const;
 
-    void tts_feed(llama_token tok, vc_tts_pacing & pacing);
+    bool tts_feed(llama_token tok, vc_tts_pacing & pacing);
     bool step(const float * a, bool conditioning, llama_token force_func, bool feed_tts);
     bool run_system(const std::string & prompt);
     bool run_turn(const std::string & wav_path, const std::string & out_wav, int stream_frames, int initial_stream_frames, json & result);
@@ -766,9 +766,9 @@ bool vc_session::reset_system() {
 // Akinas"). Whatever the tts keys off, it is not text arriving in step with
 // the voice, and a throttle that looks like natural pacing is out of
 // distribution.
-void vc_session::tts_feed(llama_token tok, vc_tts_pacing & pacing) {
+bool vc_session::tts_feed(llama_token tok, vc_tts_pacing & pacing) {
     if (!tts) {
-        return;
+        return true;
     }
     if (tok != tok_pad) {
         pacing.queue.push_back(tok);
@@ -805,7 +805,9 @@ void vc_session::tts_feed(llama_token tok, vc_tts_pacing & pacing) {
         }
     }
 
-    voicechat_tts_step(tts, out);
+    if (!voicechat_tts_step(tts, out)) {
+        return false;
+    }
     const bool quiet = voicechat_tts_silence_cos(tts) >= silence_cos;
     if (pace_dump) {
         LOG_INF("PACE f=%4d q=%3d quiet=%3d voiced=%4d rel=%4d out=%-12s\n",
@@ -814,6 +816,7 @@ void vc_session::tts_feed(llama_token tok, vc_tts_pacing & pacing) {
     }
     pacing.quiet   = quiet ? pacing.quiet + 1 : 0;
     pacing.voiced += quiet ? 0 : 1;
+    return true;
 }
 
 // One 80 ms frame.
@@ -900,8 +903,9 @@ bool vc_session::step(const float * a, bool conditioning, llama_token force_func
     if (tts && feed_tts && t > 0 && voicechat_tts_remaining_frames(tts) > 0) {
         const bool idle = skip_listen && listening && last_text == tok_pad &&
                           tts_pacing.queue.empty() && voicechat_tts_silence_cos(tts) >= silence_cos;
-        if (!idle) {
-            tts_feed(last_text, tts_pacing);
+        if (!idle && !tts_feed(last_text, tts_pacing)) {
+            ev.error("speech generator failed at frame " + std::to_string(t));
+            return false;
         }
     }
 
@@ -1530,7 +1534,10 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
                 was_cancelled = true;
                 break;
             }
-            tts_feed(tok_pad, tts_pacing);
+            if (!tts_feed(tok_pad, tts_pacing)) {
+                ev.error("speech generator failed while draining");
+                return false;
+            }
             n_silent = voicechat_tts_silence_cos(tts) >= silence_cos ? n_silent + 1 : 0;
             // text still waiting in the queue is speech that has not been said
             if (tts_pacing.queue.empty() && n_drain >= n_drain_min && n_silent >= n_drain_quiet) {
@@ -2133,14 +2140,15 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     vc_tts_pacing pacing;
     int stepped = 0;
     bool stream_ok = true;
+    bool tts_ok = true;
     for (llama_token tok : toks) {
-        sess.tts_feed(tok, pacing);
+        tts_ok = tts_ok && sess.tts_feed(tok, pacing);
         ++stepped;
         if (stream_ok && !stream_audio(false)) {
             stream_ok = false;
         }
         for (int i = 1; i < pace; ++i) {
-            sess.tts_feed(sess.tok_pad, pacing);
+            tts_ok = tts_ok && sess.tts_feed(sess.tok_pad, pacing);
             ++stepped;
             if (stream_ok && !stream_audio(false)) {
                 stream_ok = false;
@@ -2150,8 +2158,8 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
     int n_silent = 0;
     const int drain_cap = std::min(max_frames - stepped,
                                    sess.n_drain_max + 4 * (int) pacing.queue.size());
-    for (int i = 0; i < drain_cap; ++i) {
-        sess.tts_feed(sess.tok_pad, pacing);
+    for (int i = 0; i < drain_cap && tts_ok; ++i) {
+        tts_ok = sess.tts_feed(sess.tok_pad, pacing);
         ++stepped;
         if (stream_ok && !stream_audio(false)) {
             stream_ok = false;
@@ -2161,9 +2169,11 @@ static bool vc_say(vc_session & sess, const std::string & text, int pace, const 
             break;
         }
     }
-    const bool complete = stepped < max_frames ||
-                          (pacing.queue.empty() && n_silent >= sess.n_drain_quiet);
-    if (!complete) {
+    const bool complete = tts_ok && (stepped < max_frames ||
+                          (pacing.queue.empty() && n_silent >= sess.n_drain_quiet));
+    if (!tts_ok) {
+        LOG_ERR("say: speech generator failed\n");
+    } else if (!complete) {
         LOG_ERR("say: out of speech frames before the clip finished\n");
     }
     const bool written = stream_frames > 0

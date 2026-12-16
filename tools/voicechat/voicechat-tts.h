@@ -21,8 +21,9 @@ struct voicechat_tts;
 voicechat_tts * voicechat_tts_init(const char * fname, const char * device,
                                    int n_threads, int n_frames_max, uint32_t seed);
 
-// one 80 ms frame; text_token is this frame's token on the STT text channel
-void voicechat_tts_step(voicechat_tts * tts, int32_t text_token);
+// one 80 ms frame; text_token is this frame's token on the STT text channel.
+// false when the frame could not be made (out of cache or device memory); no frame is added then
+bool voicechat_tts_step(voicechat_tts * tts, int32_t text_token);
 
 // cosine between the last generated frame's latent and the codec silence
 // latent: ~1.0 while the speaker is quiet, well below it on any voiced frame.

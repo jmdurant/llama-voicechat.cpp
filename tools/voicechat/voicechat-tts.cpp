@@ -278,10 +278,10 @@ struct voicechat_tts {
     bool init_backend(const char * device, int n_threads);
     bool mirror_weights();
     bool warmup();
-    void frame_cond(int32_t tok, float * out);
-    void backbone_step(const float * code_emb, const float * cond,
+    bool frame_cond(int32_t tok, float * out);
+    bool backbone_step(const float * code_emb, const float * cond,
                        int n_tok, const float * mask, float * h_cond, float * h_uncond);
-    void generate_codes(const float * h_cond, const float * h_uncond, int32_t * code);
+    bool generate_codes(const float * h_cond, const float * h_uncond, int32_t * code);
     void depthsum(const int32_t * code, float * out) const;
 
     ggml_tensor * build_gemma_block(ggml_context * ctx, const vc_tts_layer & L, ggml_tensor * x,
@@ -843,11 +843,11 @@ void voicechat_tts::depthsum(const int32_t * code, float * out) const {
 }
 
 // conditioning vector for one text token: char aware subword encoder + flags
-void voicechat_tts::frame_cond(int32_t tok, float * out) {
+bool voicechat_tts::frame_cond(int32_t tok, float * out) {
     auto it = cond_cache.find(tok);
     if (it != cond_cache.end()) {
         memcpy(out, it->second.data(), n_embd * sizeof(float));
-        return;
+        return true;
     }
 
     std::vector<float> cond(n_embd, 0.0f);
@@ -873,7 +873,10 @@ void voicechat_tts::frame_cond(int32_t tok, float * out) {
         x = build_gemma_block(ctx, cas, x, pp.data(), nc, cas_rope_base, cas_softcap, cas_attn_scale,
                               nullptr, nullptr, nullptr, 0, 0);
         x = rms(ctx, x, cas_out_norm, eps);
-        sched.compute({ x });
+        if (!sched.compute({ x })) {
+            sched.end();
+            return false;
+        }
 
         std::vector<float> xh((size_t) nc * n_embd);
         sched.get(x, xh.data());
@@ -900,11 +903,12 @@ void voicechat_tts::frame_cond(int32_t tok, float * out) {
 
     cond_cache[tok] = cond;
     memcpy(out, cond.data(), n_embd * sizeof(float));
+    return true;
 }
 
 // one backbone pass over n_tok new positions; code_emb/cond carry 2*n_tok rows
 // (conditional rows first). h_cond/h_uncond receive the last position's state.
-void voicechat_tts::backbone_step(const float * code_emb, const float * cond,
+bool voicechat_tts::backbone_step(const float * code_emb, const float * cond,
                                   int n_tok, const float * mask, float * h_cond, float * h_uncond) {
     const int n = 2 * n_tok;
 
@@ -941,7 +945,10 @@ void voicechat_tts::backbone_step(const float * code_emb, const float * cond,
                               cache_k[il], cache_v[il], pos, n_tok);
     }
     x = rms(ctx, x, output_norm, eps);
-    sched.compute({ x });
+    if (!sched.compute({ x })) {
+        sched.end();
+        return false;
+    }
 
     // only the last position of each half is needed
     const size_t row = (size_t) n_embd * sizeof(float);
@@ -950,11 +957,12 @@ void voicechat_tts::backbone_step(const float * code_emb, const float * cond,
     sched.end();
 
     pos += n_tok;
+    return true;
 }
 
 // --------------------------------------------------------------- MoG sampler
 
-void voicechat_tts::generate_codes(const float * h_cond, const float * h_uncond, int32_t * code) {
+bool voicechat_tts::generate_codes(const float * h_cond, const float * h_uncond, int32_t * code) {
     for (int q = 0; q < n_quant; ++q) {
         code[q] = n_codebook;   // masked
     }
@@ -999,7 +1007,10 @@ void voicechat_tts::generate_codes(const float * h_cond, const float * h_uncond,
         ggml_tensor * t_else   = ggml_mul_mat(ctx, mog_else_w, xg);
         // xg is read back too, so it has to be an output; the allocator would
         // hand its memory to the three head matmuls otherwise
-        sched.compute({ t_logits, t_logs, t_else, xg });
+        if (!sched.compute({ t_logits, t_logs, t_else, xg })) {
+            sched.end();
+            return false;
+        }
 
         std::vector<float> logits(n_pred), mu_res(n_latent), xg_h(n_embd);
         float logs_raw = 0.0f;
@@ -1094,6 +1105,7 @@ void voicechat_tts::generate_codes(const float * h_cond, const float * h_uncond,
         }
         cnt += k;
     }
+    return true;
 }
 
 // -------------------------------------------------------------------- warmup
@@ -1130,9 +1142,13 @@ bool voicechat_tts::warmup() {
     for (int t = 0; t < T; ++t) {
         float * dst = cond.data() + (size_t) t * n_embd;
         if (t == T - 2) {
-            frame_cond(text_pad, dst);
+            if (!frame_cond(text_pad, dst)) {
+                return false;
+            }
         } else if (t == T - 1) {
-            frame_cond(text_eos, dst);
+            if (!frame_cond(text_eos, dst)) {
+                return false;
+            }
         } else {
             const int32_t fc = cont_flags[text_pad], fs = special_flags[text_pad];
             for (int j = 0; j < n_embd; ++j) {
@@ -1152,7 +1168,9 @@ bool voicechat_tts::warmup() {
     }
 
     std::vector<float> hc(n_embd), hu(n_embd);
-    backbone_step(code_emb.data(), cond.data(), T, mask.data(), hc.data(), hu.data());
+    if (!backbone_step(code_emb.data(), cond.data(), T, mask.data(), hc.data(), hu.data())) {
+        return false;
+    }
 
     prev_code.assign(n_quant, speech_pad);
 
@@ -1164,10 +1182,40 @@ bool voicechat_tts::warmup() {
 
 // ------------------------------------------------------------------------ api
 
+static std::vector<float> codec_decode(voicechat_tts * tts, const std::vector<float> & lat, int T);
+
+// Run the largest graphs once, so a device that is too small fails at startup
+// and not in the middle of a call. The backbone step writes only the last cache
+// row, which is always written again before it is read; the rng is restored.
+static bool tts_preflight(voicechat_tts * tts) {
+    const int pos0 = tts->pos;
+    const std::mt19937 rng0 = tts->rng;
+    std::vector<float> zin((size_t) 2 * tts->n_embd, 0.0f), hc(tts->n_embd), hu(tts->n_embd);
+    std::vector<int32_t> code(tts->n_quant);
+    tts->pos = tts->n_ctx - 1;
+    bool ok = tts->backbone_step(zin.data(), zin.data(), 1, nullptr, hc.data(), hu.data()) &&
+              tts->generate_codes(hc.data(), hu.data(), code.data());
+    tts->pos = pos0;
+    tts->rng = rng0;
+    if (ok) {
+        // 16 frames: one full chunk plus its causal lead, the largest codec graph
+        const int T = 16;
+        std::vector<float> lat((size_t) T * tts->n_latent);
+        for (int t = 0; t < T; ++t) {
+            tts->depthsum(tts->silence.data(), lat.data() + (size_t) t * tts->n_latent);
+        }
+        ok = !codec_decode(tts, lat, T).empty();
+    }
+    if (!ok) {
+        LOG_ERR("voicechat-tts: not enough device memory for a %d frame speech cache; lower --tts-seconds\n", tts->n_ctx);
+    }
+    return ok;
+}
+
 voicechat_tts * voicechat_tts_init(const char * fname, const char * device,
                                    int n_threads, int n_frames_max, uint32_t seed) {
     voicechat_tts * tts = new voicechat_tts();
-    if (!tts->load(fname, device, n_threads, n_frames_max, seed) || !tts->warmup()) {
+    if (!tts->load(fname, device, n_threads, n_frames_max, seed) || !tts->warmup() || !tts_preflight(tts)) {
         voicechat_tts_free(tts);
         return nullptr;
     }
@@ -1175,10 +1223,10 @@ voicechat_tts * voicechat_tts_init(const char * fname, const char * device,
     return tts;
 }
 
-void voicechat_tts_step(voicechat_tts * tts, int32_t text_token) {
+bool voicechat_tts_step(voicechat_tts * tts, int32_t text_token) {
     if (tts->pos + 1 > tts->n_ctx) {
         LOG_ERR("voicechat-tts: out of cache (%d frames)\n", tts->n_ctx);
-        return;
+        return false;
     }
 
     // on eos the previous audio frame is forced to silence before embedding
@@ -1194,17 +1242,29 @@ void voicechat_tts_step(voicechat_tts * tts, int32_t text_token) {
     std::vector<float> cond((size_t) 2 * tts->n_embd);
     memcpy(code_emb.data(), ce.data(), tts->n_embd * sizeof(float));
     memcpy(code_emb.data() + tts->n_embd, ce.data(), tts->n_embd * sizeof(float));
-    tts->frame_cond(text_token, cond.data());
+    if (!tts->frame_cond(text_token, cond.data())) {
+        LOG_ERR("voicechat-tts: subword encoder failed\n");
+        return false;
+    }
     memcpy(cond.data() + tts->n_embd, tts->null_emb.data(), tts->n_embd * sizeof(float));
 
     std::vector<float> hc(tts->n_embd), hu(tts->n_embd);
-    tts->backbone_step(code_emb.data(), cond.data(), 1, nullptr, hc.data(), hu.data());
+    if (!tts->backbone_step(code_emb.data(), cond.data(), 1, nullptr, hc.data(), hu.data())) {
+        LOG_ERR("voicechat-tts: backbone step failed at frame %d\n", (int) tts->frames.size());
+        return false;
+    }
 
     std::vector<int32_t> code(tts->n_quant);
-    tts->generate_codes(hc.data(), hu.data(), code.data());
+    if (!tts->generate_codes(hc.data(), hu.data(), code.data())) {
+        // drop the backbone position too, so pos and frames stay in step
+        tts->pos -= 1;
+        LOG_ERR("voicechat-tts: sampler failed at frame %d\n", (int) tts->frames.size());
+        return false;
+    }
     tts->frames.push_back(code);
     tts->frame_toks.push_back(text_token);
     tts->prev_code = code;
+    return true;
 }
 
 float voicechat_tts_silence_cos(const voicechat_tts * tts) {
@@ -1295,7 +1355,11 @@ static std::vector<float> codec_decode(voicechat_tts * tts, const std::vector<fl
         }
         ggml_tensor * head_w = ggml_reshape_2d(ctx, tts->dec_head, tts->dec_head->ne[1], n_spec);
         x = ggml_mul_mat(ctx, head_w, x);                                     // [n_spec, L]
-        tts->sched.compute({ x });
+        if (!tts->sched.compute({ x })) {
+            tts->sched.end();
+            LOG_ERR("voicechat-tts: codec decode failed\n");
+            return {};
+        }
 
         std::vector<float> xh((size_t) n_spec * L0 * up_total);
         tts->sched.get(x, xh.data());
@@ -1587,6 +1651,9 @@ bool voicechat_tts_write_wav(voicechat_tts * tts, const char * path, int n_skip,
     }
 
     std::vector<float> spec_all = codec_decode(tts, lat, n_dec);
+    if (spec_all.empty()) {
+        return false;
+    }
     int up_total = 1;
     for (int r : tts->dec_rates) {
         up_total *= r;
