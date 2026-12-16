@@ -294,7 +294,8 @@ struct vc_events {
         if (!as_json) {
             return;
         }
-        const std::string s = j.dump();
+        // a token piece can end mid utf-8 character; replace it, do not throw
+        const std::string s = j.dump(-1, ' ', false, json::error_handler_t::replace);
         fwrite(s.data(), 1, s.size(), stdout);
         fputc('\n', stdout);
         fflush(stdout);
@@ -456,6 +457,10 @@ struct vc_session {
 
     vc_events ev;
 
+    // state before the running turn, for cancel and failure rollback
+    vc_checkpoint turn_cp;
+    bool          has_turn_cp = false;
+
     // Asked for a tool result the moment the function channel closes a call. The
     // string is spliced into the function channel as-is (wrapped in
     // <TOOL_RESPONSE>[...]</TOOL_RESPONSE> if it is bare); empty means "no
@@ -469,6 +474,7 @@ struct vc_session {
     void reset();
     bool save_checkpoint(vc_checkpoint & cp);
     bool restore_checkpoint(const vc_checkpoint & cp);
+    bool rollback_turn();
     bool checkpoint_system();
     bool reset_system();
     std::string system_cache_path(const std::string & prompt) const;
@@ -657,6 +663,25 @@ bool vc_session::restore_checkpoint(const vc_checkpoint & cp) {
     last_text  = tok_pad;
     last_func  = tok_pad;
     tts_pacing = cp.tts_pacing;
+    return true;
+}
+
+// Undo a turn that was cancelled or failed partway. No-op when nothing moved.
+bool vc_session::rollback_turn() {
+    if (!has_turn_cp) {
+        return false;
+    }
+    has_turn_cp = false;
+    const bool dirty = t != turn_cp.t || (tts && voicechat_tts_n_frames(tts) != (int) turn_cp.tts_state.n_frames);
+    if (!dirty) {
+        tts_pacing.queue.clear();
+        return true;
+    }
+    if (!restore_checkpoint(turn_cp)) {
+        LOG_WRN("turn %d: could not roll back turn state\n", n_turns);
+        tts_pacing.queue.clear();
+        return false;
+    }
     return true;
 }
 
@@ -1129,12 +1154,11 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
     };
     bool was_cancelled = false;
 
-    vc_checkpoint pre_turn;
-    bool has_pre_turn = false;
+    has_turn_cp = false;
     if (cancelled()) {
         was_cancelled = true;
     } else if (is_cancelled) {
-        has_pre_turn = save_checkpoint(pre_turn);
+        has_turn_cp = save_checkpoint(turn_cp);
     }
 
     // --------------------------------------------------------- duplex loop
@@ -1498,12 +1522,7 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
 
     if (was_cancelled) {
         const int cancel_t = t;
-        const bool dirty = has_pre_turn && (t != pre_turn.t ||
-            (tts && voicechat_tts_n_frames(tts) != (int) pre_turn.tts_state.n_frames));
-        if (dirty && !restore_checkpoint(pre_turn)) {
-            LOG_WRN("turn %d: could not roll back cancelled turn state\n", n_turns);
-            tts_pacing.queue.clear();
-        } else if (!dirty) {
+        if (!rollback_turn()) {
             tts_pacing.queue.clear();
         }
         result["t"] = t;
@@ -1752,6 +1771,16 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
         {"frame_rate",    12.5},
     });
 
+    // a failed turn still ends with turn_end, so the client does not wait forever
+    int turn_running = 0;
+    auto fail_turn = [&](int turn_id) {
+        sess.rollback_turn();
+        sess.turn_cp = {};
+        sess.n_turns = std::max(sess.n_turns, turn_id);
+        sess.ev.emit(json{{"kind", "turn_end"}, {"turn", turn_id},
+                          {"text", ""}, {"t", sess.t}, {"failed", true}});
+    };
+
     json cmd;
     while (!stop_requested && commands.pop(cmd)) {
         try {
@@ -1872,13 +1901,16 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
                     sess.ev.emit(json{{"kind", "warning"}, {"code", "cancel_idle"}, {"message", "no matching active turn to cancel"}});
                 }
                 commands.set_active_turn(turn_id);
+                turn_running = turn_id;
                 json res;
                 const bool ok = sess.run_turn(wav, out, stream_frames, initial_stream_frames, res);
                 commands.set_active_turn(0);
+                turn_running = 0;
                 if (!ok) {
-                    sess.ev.emit(json{{"kind", "turn_end"}, {"turn", turn_id},
-                                      {"text", ""}, {"failed", true}});
+                    fail_turn(turn_id);
                 } else {
+                    sess.has_turn_cp = false;
+                    sess.turn_cp = {};
                     sess.ev.emit(res);
                 }
                 continue;
@@ -1887,6 +1919,10 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
         } catch (const std::exception & e) {
             commands.set_active_turn(0);
             sess.ev.error(std::string("command error: ") + e.what());
+            if (turn_running != 0) {
+                fail_turn(turn_running);
+                turn_running = 0;
+            }
         }
     }
 
