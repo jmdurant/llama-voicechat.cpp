@@ -262,6 +262,33 @@ static bool tail_is_repeating(const std::vector<llama_token> & hist, int period,
     return true;
 }
 
+// True when every token of the last `period` is a digit (spoken or numeric) or a
+// separator, with at least one digit. Phone numbers and codes repeat digits.
+static bool tail_is_digits(llama_context * lctx, const std::vector<llama_token> & hist, int period) {
+    static const char * words[] = { "zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine" };
+    bool any_digit = false;
+    for (size_t i = hist.size() - period; i < hist.size(); ++i) {
+        std::string s;
+        for (char c : common_token_to_piece(lctx, hist[i])) {
+            if (c != ' ' && c != ',' && c != '-' && c != '.') {
+                s += (char) tolower((unsigned char) c);
+            }
+        }
+        if (s.empty()) {
+            continue;
+        }
+        bool digit = std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+        for (const char * w : words) {
+            digit = digit || s == w;
+        }
+        if (!digit) {
+            return false;
+        }
+        any_digit = true;
+    }
+    return any_digit;
+}
+
 static bool read_file(const char * path, std::string & out) {
     FILE * f = fopen(path, "rb");
     if (!f) {
@@ -408,6 +435,8 @@ struct vc_session {
     // worth of tokens, two back-to-back copies are already a loop.
     int n_rep_period_max = 48;
     static int n_rep_repeats(int period) { return period <= 8 ? 3 : 2; }
+    // a digit-only cluster is a loop only past this many tokens, longer than any phone number
+    int n_rep_digits = 12;
 
     // running state: this is the conversation
     int         t        = 0;   // next frame position on the timeline
@@ -1332,7 +1361,10 @@ bool vc_session::run_turn(const std::string & wav_path, const std::string & out_
             rep_hist.push_back(id);
             for (int p = 1; p <= n_rep_period_max && !is_repeating; ++p) {
                 is_repeating = tail_is_repeating(rep_hist, p, n_rep_repeats(p));
-                rep_period   = p;
+                if (is_repeating && tail_is_digits(lctx, rep_hist, p)) {
+                    is_repeating = tail_is_repeating(rep_hist, p, std::max(n_rep_repeats(p), (n_rep_digits + p - 1) / p));
+                }
+                rep_period = p;
             }
             if (is_repeating) {
                 LOG_INF("frame %d: text channel repeating on a %d token cluster, "
