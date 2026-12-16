@@ -400,13 +400,14 @@ mode; every log line stays on stderr):
 {"cmd":"say","text":"Hello","out":"hello.wav"}
 {"cmd":"tool_response","call_id":1,"text":"{...}","is_error":false,"stop_tools":true}
 {"cmd":"tool_skip","call_id":1}
+{"cmd":"context","text":"Earlier in this call: ..."}   right after system or reset_system
 {"cmd":"reset_system"} {"cmd":"reset"} {"cmd":"ping"} {"cmd":"quit"}
 ```
 
 ```
 ready system_start system turn_start assistant_text_delta function_delta
 tool_call_start tool_call tool_response tool_response_end audio turn_end
-progress warning error bye
+progress warning error bye context
 ```
 
 Each turn is the user's audio, then decoding past it on a zero audio embedding
@@ -428,6 +429,11 @@ every chunk.
 the matching speech-generator state. It preserves loaded weights and the
 system-prefix cache. `reset` clears the whole timeline, including the system
 prompt.
+
+`context` feeds more conditioning text after the system prompt, the same way
+the system prompt is fed, e.g. a recap of the call after `reset_system`. It is
+not part of the system checkpoint, so the next `reset_system` drops it. Special
+tokens in the text are not parsed. Each token costs one frame of decode.
 
 `cancel_turn` cooperatively stops the matching active (or queued) turn between
 inference or speech-generation steps and rolls the LLM and TTS state back to the

@@ -518,6 +518,7 @@ struct vc_session {
     bool tts_feed(llama_token tok, vc_tts_pacing & pacing);
     bool step(const float * a, bool conditioning, llama_token force_func, bool feed_tts);
     bool run_system(const std::string & prompt);
+    bool run_context(const std::string & text);
     bool run_turn(const std::string & wav_path, const std::string & out_wav, int stream_frames, int initial_stream_frames, json & result);
 };
 
@@ -1131,6 +1132,30 @@ bool vc_session::run_system(const std::string & prompt) {
     if (!cache_path.empty()) {
         save_system_cache(cache_path);
     }
+    return true;
+}
+
+// Extra conditioning after the system prompt, e.g. a recap of the call after
+// reset_system. Not checkpointed, so the next reset_system drops it again.
+// Special tokens are not parsed: the text may carry caller speech.
+bool vc_session::run_context(const std::string & text) {
+    std::vector<llama_token> toks;
+    toks.push_back(tok_bos);
+    for (llama_token tok : common_tokenize(lctx, text, false, false)) {
+        toks.push_back(tok);
+    }
+    toks.push_back(llama_vocab_eos(vocab));
+    if (t + (int) toks.size() >= n_frames_max) {
+        LOG_ERR("context: %d tokens do not fit in the %d frame session\n", (int) toks.size(), n_frames_max);
+        return false;
+    }
+    const int64_t t0 = ggml_time_ms();
+    for (llama_token tok : toks) {
+        if (!embd.row(tok, srow.data()) || !step(srow.data(), /*conditioning =*/ true, -1, /*feed_tts =*/ false)) {
+            return false;
+        }
+    }
+    LOG_INF("context: %d tokens in %" PRId64 " ms\n", (int) toks.size(), ggml_time_ms() - t0);
     return true;
 }
 
@@ -1894,6 +1919,26 @@ static int vc_serve_worker(vc_session & sess, vc_command_queue & commands) {
                     continue;
                 }
                 sess.ev.emit(json{{"kind", "system"}, {"t", sess.t}});
+                continue;
+            }
+            if (c == "context") {
+                std::string text;
+                if (!json_opt_string(cmd, "text", text) || text.empty()) {
+                    sess.ev.error("context text must be a non-empty string");
+                    continue;
+                }
+                if (!sess.sys_done || sess.n_turns != 0) {
+                    sess.ev.error("context has to come right after the system prompt or reset_system");
+                    continue;
+                }
+                if (!sess.run_context(text)) {
+                    if (!sess.reset_system()) {
+                        sess.reset();
+                    }
+                    sess.ev.error("context failed");
+                    continue;
+                }
+                sess.ev.emit(json{{"kind", "context"}, {"t", sess.t}});
                 continue;
             }
             if (c == "say") {
