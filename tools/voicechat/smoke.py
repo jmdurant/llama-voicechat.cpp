@@ -117,10 +117,15 @@ def main():
             "--tts", os.path.join(m, "voicechat-tts-Q4_0.gguf"),
             "--serve", "--session-seconds", "240", "--tts-seconds", "60", "--extra-decoding-seconds", "20",
             "--threads", str(args.threads)]
-    if args.device != "cpu":
-        argv += ["--device", args.device, "--tts-device", args.device, "-ngl", "99"]
     env = dict(os.environ, VC_NO_BARGE="1", VC_FORCE_BOS="1", VC_QUIET="6", VC_TTS_SKIP_LISTEN="1",
+               VC_MAX_AUDIO_SECONDS="10",
                GGML_CUDA_DISABLE_GRAPHS="1")
+    env.pop("VC_TTS_DEVICE", None)
+    if args.device.lower() == "cpu":
+        argv += ["--device", "none", "-ngl", "0", "--no-mmproj-offload", "--tts-device", "CPU"]
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        argv += ["--device", args.device, "--tts-device", args.device, "-ngl", "99"]
 
     work = tempfile.mkdtemp(prefix="voicechat-smoke-")
     q_hours, q_name = os.path.join(work, "q-hours.wav"), os.path.join(work, "q-name.wav")
@@ -138,6 +143,11 @@ def main():
         check("ready", ready.get("tts") is True, json.dumps(ready))
 
         eng.send(cmd="system", text=SYSTEM)
+        eng.until("system", deadline, seen)
+        eng.send(cmd="cancel_turn", turn=1)
+        eng.send(cmd="ping")
+        eng.until("pong", deadline, seen)
+        check("idle cancel rejected", any(e.get("code") == "cancel_idle" for e in seen))
         eng.send(cmd="say", id=1, text=Q_HOURS, out=q_hours)
         eng.send(cmd="say", id=2, text=Q_NAME, out=q_name)
         # turn 1 answers; turn 2 is cancelled while still queued behind it
@@ -150,7 +160,37 @@ def main():
         eng.send(cmd="context", text=RECAP)
         eng.send(cmd="turn", audio=q_name, out=os.path.join(work, "a3.wav"))
         eng.send(cmd="ping")
-        eng.until("pong", deadline, seen)
+        before = eng.until("pong", deadline, seen)
+
+        # Exercise a failed non-streaming write after the model has advanced.
+        failure = []
+        missing = os.path.join(work, "missing", "answer.wav")
+        eng.send(cmd="turn", audio=q_hours, out=missing)
+        failed = eng.until("turn_end", deadline, failure)
+        eng.send(cmd="ping")
+        after = eng.until("pong", deadline, failure)
+        errors = [e.get("message") for e in failure if e.get("kind") == "error"]
+        check("failed WAV rolls back", errors == ["could not write " + missing] and failed.get("failed") is True
+              and not failed.get("reset_required") and before["t"] == failed["t"] == after["t"], json.dumps(failed))
+
+        # A clip exactly at the limit has an extra encoder frame from padding.
+        boundary = os.path.join(work, "boundary.wav")
+        for extra in (0, 1):
+            with wave.open(boundary, "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+                wav.writeframes(bytes(2 * (10 * 16000 + extra)))
+            events = []
+            eng.send(cmd="turn", audio=boundary)
+            if not extra:
+                progress = eng.until("progress", deadline, events)
+                eng.send(cmd="cancel_turn", turn=after["turns"] + 1)
+                end = eng.until("turn_end", deadline, events)
+                check("cancel at audio limit rolls back", progress["t"] > after["t"] and end.get("cancelled") is True
+                      and end["t"] == after["t"], json.dumps(end))
+            else:
+                end = eng.until("turn_end", deadline, events)
+                check("one sample over limit rejected", end.get("failed") is True and end["t"] == after["t"]
+                      and any(e.get("kind") == "error" and "second limit" in e["message"] for e in events))
         eng.send(cmd="quit")
         eng.until("bye", deadline, seen)
         code = eng.proc.wait(timeout=60)
@@ -168,8 +208,13 @@ def main():
     a1 = ends[0] if len(ends) > 0 else {}
     text1 = str(a1.get("text", "")).lower()
     check("answer uses the system prompt", "eight" in text1 or "8" in text1, a1.get("text", ""))
-    parts = [e["path"] for e in seen if e.get("kind") == "audio" and e.get("turn") == 1 and "path" in e
-             and e.get("source") != "say" and os.path.exists(e["path"])]
+    # reset_system reuses turn 1. Only inspect the first answer.
+    first = seen[:seen.index(a1)] if a1 else []
+    chunks = [e for e in first if e.get("kind") == "audio" and e.get("turn") == 1 and e.get("source") != "say"]
+    parts = [e["path"] for e in chunks if os.path.isfile(e.get("path", ""))]
+    check("first answer streamed in order", 0 < len(parts) == len(chunks) == a1.get("audio_parts")
+          and all(e.get("sequence") == i and e.get("final") == (i == len(chunks))
+                  for i, e in enumerate(chunks, 1)))
     secs, rms = wav_stats(parts)
     check("answer speech is not silent", secs > 1.0 and rms > 300, "%.2f s, rms %.0f, %d parts" % (secs, rms, len(parts)))
 

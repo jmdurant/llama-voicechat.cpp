@@ -436,11 +436,14 @@ the system prompt is fed, e.g. a recap of the call after `reset_system`. It is
 not part of the system checkpoint, so the next `reset_system` drops it. Special
 tokens in the text are not parsed. Each token costs one frame of decode.
 
-`cancel_turn` cooperatively stops the matching active (or queued) turn between
-inference or speech-generation steps and rolls the LLM and TTS state back to the
-pre-turn checkpoint. Its `turn_end` event includes `"cancelled":true`; no more
-audio is written. A `cancel_turn` that misses an already-finished turn emits a
-non-fatal `warning` (`"code":"cancel_idle"`).
+`cancel_turn` stops a matching active or queued turn between inference or speech-generation steps and emits `turn_end` with `"cancelled":true`.
+If no request matches, the engine emits a non-fatal `warning` with `"code":"cancel_idle"` and leaves future turns alone.
+
+A failed turn, including a failed WAV write, ends with `"failed":true`.
+Both failed and cancelled turns consume their turn ID and restore the pre-turn model, sampler and speech state.
+Clients should stop playback of any audio already received for that turn.
+If rollback itself fails, `turn_end` also includes `"reset_required":true`.
+Send `reset_system` or `reset` before submitting another turn.
 
 `cancel_say` stops the `say` with that `id` (any say when `id` is left out), or drops it if it is still queued. Its `say_end` has `"ok":false,"cancelled":true`.
 
@@ -575,6 +578,7 @@ the frames go by:
 
 In `--serve`, echo the `call_id` from `tool_call` in `tool_response` or
 `tool_skip`. IDs increase across resets. Replies for other calls are rejected.
+While a tool call is pending, the engine waits for its reply and keeps queued turns and speech requests in order.
 
 The tts is not stepped at all over that region, so the gap is simply not in the
 wav - the same thing the reference does afterwards with `splice_fc_audio_gap`.
@@ -604,12 +608,9 @@ the words slur rather than slow down.
 
 ### Smoke test
 
-`smoke.py` runs the real models through `--serve` and checks what only a full
-run can show: an answer that uses the system prompt, speech that is not silent,
-`cancel_turn` on a queued turn, `cancel_say`, and recall after `reset_system`
-plus `context`. It makes its question audio with `say`, so it needs no
-fixtures, and defaults to the cpu so it can run beside a live engine. About a
-minute on 8 threads.
+`smoke.py` runs the real models through `--serve` and makes its own question audio with `say`.
+It checks the system prompt, ordered speech chunks, cancellation, rollback on WAV write failure, the audio duration limit and recall after `reset_system` plus `context`.
+It defaults to CPU even with a CUDA build so it can run beside a live engine.
 
 ```bash
 python3 tools/voicechat/smoke.py --models DIR --build build-smoke   # cpu build, then the test
